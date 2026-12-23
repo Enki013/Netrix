@@ -64,7 +64,9 @@ static struct {
 static int send_config_cmd(uint8_t cmd, uint16_t queue_num, uint16_t pf);
 static int set_queue_mode(uint16_t queue_num, uint8_t mode, uint32_t range);
 static void set_queue_maxlen_best_effort(uint16_t queue_num, uint32_t max_len);
+#ifdef NFQA_CFG_F_FAIL_OPEN
 static void set_queue_flags_best_effort(uint16_t queue_num, uint32_t flags, uint32_t mask);
+#endif
 static int parse_packet(struct nlmsghdr* nlh, NfqueuePacket* pkt);
 static int send_verdict(uint32_t packet_id, uint32_t verdict, uint8_t* payload, uint32_t len);
 
@@ -392,7 +394,6 @@ static int set_queue_mode(uint16_t queue_num, uint8_t mode, uint32_t range) {
  * Set queue maximum packet backlog (best-effort)
  */
 static void set_queue_maxlen_best_effort(uint16_t queue_num, uint32_t max_len) {
-#ifdef NFQA_CFG_QUEUE_MAXLEN
     struct {
         struct nlmsghdr nlh;
         struct nfgenmsg nfg;
@@ -420,17 +421,13 @@ static void set_queue_maxlen_best_effort(uint16_t queue_num, uint32_t max_len) {
     peer.nl_family = AF_NETLINK;
     (void)sendto(g_nfq.nl_socket, &req, sizeof(req), 0,
                  (struct sockaddr*)&peer, sizeof(peer));
-#else
-    (void)queue_num;
-    (void)max_len;
-#endif
 }
 
+#ifdef NFQA_CFG_F_FAIL_OPEN
 /**
  * Set queue config flags such as NFQA_CFG_F_FAIL_OPEN (best-effort)
  */
 static void set_queue_flags_best_effort(uint16_t queue_num, uint32_t flags, uint32_t mask) {
-#if defined(NFQA_CFG_FLAGS) && defined(NFQA_CFG_MASK)
     struct {
         struct nlmsghdr nlh;
         struct nfgenmsg nfg;
@@ -464,12 +461,8 @@ static void set_queue_flags_best_effort(uint16_t queue_num, uint32_t flags, uint
     peer.nl_family = AF_NETLINK;
     (void)sendto(g_nfq.nl_socket, &req, sizeof(req), 0,
                  (struct sockaddr*)&peer, sizeof(peer));
-#else
-    (void)queue_num;
-    (void)flags;
-    (void)mask;
-#endif
 }
+#endif
 
 /**
  * Parse packet from netlink message (IPv4 and IPv6)

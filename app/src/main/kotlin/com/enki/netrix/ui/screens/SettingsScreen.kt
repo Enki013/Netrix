@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -196,7 +197,17 @@ fun SettingsScreen(
             // === 3. DNS AND CONNECTION ===
             item {
                 SettingsSection(title = stringResource(R.string.settings_dns_connection)) {
-                    SettingsSwitchRow(Icons.Default.Lock, stringResource(R.string.dns_doh), stringResource(R.string.dns_doh_desc), settings.useDoh) { updateSettings(settings.copy(useDoh = it)) }
+                    SettingsSwitchRow(
+                        icon = Icons.Default.Lock,
+                        title = stringResource(R.string.dns_doh),
+                        subtitle = if (settings.useRootMode) {
+                            stringResource(R.string.dns_doh_vpn_only)
+                        } else {
+                            stringResource(R.string.dns_doh_desc)
+                        },
+                        checked = settings.useDoh && !settings.useRootMode,
+                        enabled = !settings.useRootMode
+                    ) { updateSettings(settings.copy(useDoh = it)) }
                     SettingsSwitchRow(Icons.Default.Dns, stringResource(R.string.dns_custom), stringResource(R.string.dns_custom_desc), settings.customDnsEnabled) { updateSettings(settings.copy(customDnsEnabled = it)) }
                     if (settings.customDnsEnabled) {
                         SingleChoiceRow(settings.customDns, listOf("94.140.14.14" to stringResource(R.string.dns_adguard), "76.76.2.2" to stringResource(R.string.dns_controld), "1.1.1.1" to stringResource(R.string.dns_cloudflare))) { 
@@ -429,6 +440,7 @@ fun SettingsSwitchRow(
     title: String,
     subtitle: String? = null,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     val containerColor = if (checked) {
@@ -446,7 +458,8 @@ fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(value = checked, onValueChange = onCheckedChange)
+            .toggleable(value = checked, enabled = enabled, onValueChange = onCheckedChange)
+            .alpha(if (enabled) 1f else 0.5f)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -486,7 +499,8 @@ fun SettingsSwitchRow(
         // Switch (visual only - click handled by Row)
         Switch(
             checked = checked,
-            onCheckedChange = null
+            onCheckedChange = null,
+            enabled = enabled
         )
     }
 }

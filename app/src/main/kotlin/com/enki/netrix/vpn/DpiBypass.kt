@@ -244,17 +244,63 @@ class DpiBypass(
     }
 
     private fun isHttpRequest(data: ByteArray): Boolean {
-        if (data.size < 4) return false
-        val limit = minOf(8, data.size)
-        val prefix = String(data, 0, limit, Charsets.US_ASCII)
-        return prefix.startsWith("GET ") ||
-            prefix.startsWith("POST ") ||
-            prefix.startsWith("HEAD ") ||
-            prefix.startsWith("PUT ") ||
-            prefix.startsWith("DELETE ") ||
-            prefix.startsWith("OPTIONS ") ||
-            prefix.startsWith("CONNECT ") ||
-            prefix.startsWith("PATCH ")
+        if (data.size < 14) return false // Minimum: "GET / HTTP/1.0"
+        val limit = minOf(data.size, 2048)
+        var lineEnd = limit
+        for (i in 0 until limit) {
+            if (data[i] == '\n'.code.toByte()) {
+                lineEnd = if (i > 0 && data[i - 1] == '\r'.code.toByte()) i - 1 else i
+                break
+            }
+        }
+
+        // Method token: 1..24 RFC 9110 tchar bytes followed by SP.
+        var sp1 = -1
+        for (i in 0 until minOf(lineEnd, 25)) {
+            val b = data[i].toInt() and 0xFF
+            if (b == ' '.code) {
+                sp1 = i
+                break
+            }
+            if (!isHttpTokenChar(b)) return false
+        }
+        if (sp1 <= 0 || sp1 > 24) return false
+
+        // Non-empty request target followed by SP.
+        var sp2 = -1
+        for (i in sp1 + 1 until lineEnd) {
+            if (data[i] == ' '.code.toByte()) {
+                sp2 = i
+                break
+            }
+        }
+        if (sp2 <= sp1 + 1) return false
+
+        // Exact HTTP/1.x version token at end of request line.
+        val verStart = sp2 + 1
+        if (lineEnd - verStart != 8) return false
+        if (data[verStart] != 'H'.code.toByte() ||
+            data[verStart + 1] != 'T'.code.toByte() ||
+            data[verStart + 2] != 'T'.code.toByte() ||
+            data[verStart + 3] != 'P'.code.toByte() ||
+            data[verStart + 4] != '/'.code.toByte() ||
+            data[verStart + 5] != '1'.code.toByte() ||
+            data[verStart + 6] != '.'.code.toByte()
+        ) {
+            return false
+        }
+        val minor = data[verStart + 7].toInt() and 0xFF
+        return minor in '0'.code..'9'.code
+    }
+
+    private fun isHttpTokenChar(b: Int): Boolean {
+        return (b in 'A'.code..'Z'.code) ||
+            (b in 'a'.code..'z'.code) ||
+            (b in '0'.code..'9'.code) ||
+            b == '!'.code || b == '#'.code || b == '$'.code || b == '%'.code ||
+            b == '&'.code || b == '\''.code || b == '*'.code || b == '+'.code ||
+            b == '-'.code || b == '.'.code || b == '^'.code || b == '_'.code ||
+            b == '`'.code || b == '|'.code || b == '~'.code
     }
 
     private fun findHttpHost(data: ByteArray): HttpHostLocation? {

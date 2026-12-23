@@ -22,6 +22,7 @@ typedef struct {
 
 static CapturedPacket g_captured[MAX_CAPTURED];
 static int g_captured_count = 0;
+static int g_fail_send_count = 0;
 
 static void reset_capture(void) {
     memset(g_captured, 0, sizeof(g_captured));
@@ -30,6 +31,10 @@ static void reset_capture(void) {
 
 static int mock_send(uint8_t ip_version, const uint8_t* packet,
                      uint32_t len, uint32_t mark, uint32_t outdev) {
+    if (g_fail_send_count > 0) {
+        g_fail_send_count--;
+        return -1;
+    }
     assert(g_captured_count < MAX_CAPTURED);
     assert(len <= MAX_PKT_BYTES);
     CapturedPacket* c = &g_captured[g_captured_count++];
@@ -390,11 +395,86 @@ static void test_fake_methods_and_http_safe_parse(void) {
     assert(!contains_bytes(g_captured[1].data + 40, g_captured[1].len - 40, "allowed.example.com"));
 }
 
+static void test_atomic_whitelist_replace(void) {
+    dpi_whitelist_clear();
+    dpi_whitelist_add("initial.example.com");
+    assert(dpi_is_whitelisted("initial.example.com"));
+
+    const char* valid_list[] = { "new-a.example.com", "new-b.example.org." };
+    assert(dpi_whitelist_replace(valid_list, 2) == 0);
+    assert(!dpi_is_whitelisted("initial.example.com"));
+    assert(dpi_is_whitelisted("sub.new-a.example.com"));
+    assert(dpi_is_whitelisted("new-b.example.org"));
+
+    // Oversized list (> 4096) must fail and preserve existing whitelist.
+    const int oversized_count = 4097;
+    const char** oversized = (const char**)malloc(sizeof(const char*) * (size_t)oversized_count);
+    assert(oversized != NULL);
+    for (int i = 0; i < oversized_count; i++) {
+        oversized[i] = "oversize.example.com";
+    }
+    assert(dpi_whitelist_replace(oversized, oversized_count) < 0);
+    free(oversized);
+    assert(dpi_is_whitelisted("new-a.example.com"));
+    assert(dpi_is_whitelisted("new-b.example.org"));
+
+    // Overlength hostname (>= 256) must fail and preserve existing whitelist.
+    char too_long[262];
+    memset(too_long, 'a', 260);
+    too_long[260] = '\0';
+    const char* bad_list[] = { "ok.example.com", too_long };
+    assert(dpi_whitelist_replace(bad_list, 2) < 0);
+    assert(dpi_is_whitelisted("new-a.example.com"));
+    assert(!dpi_is_whitelisted("ok.example.com"));
+
+    dpi_whitelist_clear();
+}
+
+static void test_fake_send_failure_clears_flow_guard(void) {
+    uint8_t hello[2048];
+    uint32_t hello_len = build_client_hello(hello, "retry.example.com", 0);
+
+    DpiBypassSettings cfg = {
+        .method = BYPASS_FAKE,
+        .first_packet_size = 2,
+        .split_delay_ms = 0,
+        .split_count = 4,
+        .desync_https = true,
+        .desync_http = true,
+        .mix_host_case = true,
+        .block_quic = true,
+        .fake_ttl = 5
+    };
+    dpi_bypass_init(&cfg);
+    dpi_whitelist_clear();
+
+    uint8_t raw4[2500];
+    uint32_t raw4_len = build_ipv4_tcp(raw4, 54000, 443, 200000, 30, 0x18, hello, hello_len);
+    NfqueuePacket pkt4 = { .packet_id = 20, .payload = raw4, .payload_len = raw4_len };
+
+    // Simulate failure when injecting the fake ClientHello packet.
+    reset_capture();
+    g_fail_send_count = 1;
+    assert(dpi_bypass_process_packet(&pkt4, NULL) == NFQUEUE_ACCEPT);
+    assert(g_captured_count == 0);
+    assert(g_fail_send_count == 0);
+
+    // Flow guard must have been cleared so the retry injects fake + 2 split fragments.
+    reset_capture();
+    assert(dpi_bypass_process_packet(&pkt4, NULL) == NFQUEUE_DROP);
+    assert(g_captured_count == 3);
+    assert_valid_v4_packet(&g_captured[0]);
+    assert_valid_v4_packet(&g_captured[1]);
+    assert_valid_v4_packet(&g_captured[2]);
+}
+
 int main(void) {
     dpi_set_test_send_fn(mock_send);
     test_sni_and_whitelist();
     test_split_and_disorder_ipv4_ipv6();
     test_fake_methods_and_http_safe_parse();
+    test_atomic_whitelist_replace();
+    test_fake_send_failure_clears_flow_guard();
     printf("All native dpi_bypass_test assertions passed!\n");
     return 0;
 }
