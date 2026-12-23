@@ -1,9 +1,15 @@
 /**
  * dpi_bypass.c
- * 
- * Native DPI bypass implementation.
- * Modifies packets at kernel level for effective DPI circumvention.
+ *
+ * Native dual-stack (IPv4/IPv6) DPI bypass implementation.
+ * Preserves Android netd fwmark and outgoing interface index on raw injection,
+ * splits strictly inside SNI/Host, pairs fake ClientHello packets (BadSeq or
+ * low TTL/HopLimit) with SNI splitting, and avoids blocking sleeps on NFQUEUE.
  */
+
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 
 #include "dpi_bypass.h"
 
@@ -11,35 +17,43 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
 #include <pthread.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <net/if.h>
 #include <linux/ip.h>
 #include <linux/tcp.h>
 #include <sys/socket.h>
 
+#ifdef __ANDROID__
 #include <android/log.h>
-
 #define LOG_TAG "DpiBypass"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#else
+#define LOGI(...) ((void)0)
+#define LOGD(...) ((void)0)
+#define LOGE(...) ((void)0)
+#endif
 
-// Maximum whitelist entries
-#define MAX_WHITELIST 256
+#define MAX_WHITELIST_ENTRIES 4096
 #define MAX_HOSTNAME_LEN 256
-
-// Packet mark to identify our own packets (avoid re-capture)
-#define OUR_PACKET_MARK 0x10DEAD
 #define MAX_DESYNC_FLOWS 512
 #define DESYNC_FLOW_TTL_SEC 120
+#define MAX_RAW_MICRO_DELAY_US 1000
+#define BADSEQ_DELTA 65536U
+
 #define GECIT_FAKE_SNI "www.google.com"
 
 typedef struct {
-    uint32_t src_ip;
-    uint32_t dst_ip;
+    uint8_t ip_version;
+    uint8_t src_ip[16];
+    uint8_t dst_ip[16];
     uint16_t src_port;
     uint16_t dst_port;
     uint32_t first_seq;
@@ -47,144 +61,208 @@ typedef struct {
     bool used;
 } DesyncFlowEntry;
 
-// Global state
 static struct {
     DpiBypassSettings settings;
     DpiBypassStats stats;
     pthread_mutex_t lock;
-    char whitelist[MAX_WHITELIST][MAX_HOSTNAME_LEN];
+    pthread_mutex_t raw_sock_lock;
+    char** whitelist;
     int whitelist_count;
-    // Raw socket for packet injection
+    int whitelist_cap;
     int raw_socket;
+    int raw_socket6;
     uint32_t packet_mark;
     bool raw_socket_initialized;
     DesyncFlowEntry desync_flows[MAX_DESYNC_FLOWS];
     uint32_t desync_flow_cursor;
+#ifdef NETRIX_HOST_TEST
+    dpi_test_send_fn test_send_fn;
+#endif
 } g_bypass = {
     .settings = {
         .method = BYPASS_SPLIT,
         .first_packet_size = 2,
-        .split_delay_ms = 50,
+        .split_delay_ms = 0,
         .split_count = 4,
         .desync_https = true,
         .desync_http = true,
         .mix_host_case = true,
         .block_quic = true,
-        .fake_ttl = 8
+        .fake_ttl = 4
     },
     .stats = {0},
     .lock = PTHREAD_MUTEX_INITIALIZER,
+    .raw_sock_lock = PTHREAD_MUTEX_INITIALIZER,
+    .whitelist = NULL,
     .whitelist_count = 0,
+    .whitelist_cap = 0,
     .raw_socket = -1,
-    .packet_mark = OUR_PACKET_MARK,
+    .raw_socket6 = -1,
+    .packet_mark = 0,
     .raw_socket_initialized = false,
-    .desync_flows = {0},
+    .desync_flows = {{0}},
     .desync_flow_cursor = 0
+#ifdef NETRIX_HOST_TEST
+    , .test_send_fn = NULL
+#endif
+};
+
+static uint64_t g_pkt_id = 0;
+
+static const uint8_t GECIT_FAKE_CLIENT_HELLO[] = {
+    0x16, 0x03, 0x01, 0x00, 0x46, 0x01, 0x00, 0x00, 0x42, 0x03, 0x03,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x13, 0x00, 0x11,
+    0x00, 0x00, 0x0E, 0x77, 0x77, 0x77, 0x2E, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x2E, 0x63, 0x6F, 0x6D
 };
 
 // Forward declarations
-static bool should_bypass(NfqueuePacket* packet, char* hostname, int hostname_len);
-static uint8_t* apply_split(uint8_t* payload, uint32_t len, uint32_t* new_len);
-static uint8_t* apply_split_reverse(uint8_t* payload, uint32_t len, uint32_t* new_len);
-static uint8_t* apply_disorder(uint8_t* payload, uint32_t len, uint32_t* new_len);
-static uint8_t* apply_disorder_reverse(uint8_t* payload, uint32_t len, uint32_t* new_len);
-static void mix_hostname_case(uint8_t* data, uint32_t len);
-static uint16_t calculate_tcp_checksum(struct iphdr* ip, struct tcphdr* tcp, 
-                                       uint8_t* payload, uint32_t payload_len);
-static uint16_t calculate_ip_checksum(struct iphdr* ip);
+static bool populate_packet_meta(const NfqueuePacket* in, NfqueuePacket* out);
+static bool is_http_request(const uint8_t* data, uint32_t len);
+static bool find_http_host(const uint8_t* data, uint32_t len,
+                           uint32_t* val_start, uint32_t* val_len,
+                           char* host_buf, uint32_t host_buf_len);
+static void mix_http_host_header(uint8_t* data, uint32_t len);
+static bool compute_desync_region(const uint8_t* tcp_data, uint32_t tcp_data_len,
+                                  bool is_tls, uint32_t* region_start, uint32_t* region_len);
+static bool should_bypass(const NfqueuePacket* pkt, bool* out_is_tls,
+                          char* hostname, uint32_t hostname_len);
+static uint8_t* create_tcp_fragment(const NfqueuePacket* orig_pkt,
+                                    const uint8_t* tcp_data, uint32_t tcp_data_len,
+                                    uint32_t seq_offset, uint16_t frag_index,
+                                    bool is_last_frag, uint32_t* out_len);
+static int send_packet_for_meta(const NfqueuePacket* pkt, const uint8_t* raw, uint32_t raw_len);
+static int apply_split_with_injection(const NfqueuePacket* pkt, bool is_tls,
+                                      const DpiBypassSettings* cfg, bool reverse);
+static int apply_disorder_with_injection(const NfqueuePacket* pkt, bool is_tls,
+                                         const DpiBypassSettings* cfg, bool reverse);
+static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_tls,
+                                             const DpiBypassSettings* cfg, bool use_bad_seq,
+                                             uint64_t pkt_id);
+static void micro_delay_for_raw(uint32_t configured_ms);
+static uint16_t calculate_ip_checksum(const struct iphdr* ip);
+static uint16_t calculate_tcp_checksum_v4(const struct iphdr* ip, const struct tcphdr* tcp,
+                                          const uint8_t* payload, uint32_t payload_len);
+static uint16_t calculate_tcp_checksum_v6(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                                          const struct tcphdr* tcp,
+                                          const uint8_t* payload, uint32_t payload_len);
 
-// New injection-based functions
-static int apply_split_with_injection(uint8_t* payload, uint32_t len, uint32_t dst_ip, bool reverse);
-static int apply_disorder_with_injection(uint8_t* payload, uint32_t len, uint32_t dst_ip, bool reverse);
-static int apply_gecit_fake_client_hello(uint8_t* payload, uint32_t len, uint32_t dst_ip);
-static uint8_t* create_tcp_fragment(uint8_t* orig_packet, uint32_t orig_len,
-                                    uint8_t* tcp_data, uint32_t tcp_data_len,
-                                    uint32_t seq_offset, uint32_t* out_len);
-static void delay_ms(uint32_t ms);
-static bool desync_flow_should_inject(struct iphdr* ip, struct tcphdr* tcp, uint64_t pkt_id);
-static void desync_flow_forget(struct iphdr* ip, struct tcphdr* tcp);
+#ifdef NETRIX_HOST_TEST
+void dpi_set_test_send_fn(dpi_test_send_fn fn) {
+    pthread_mutex_lock(&g_bypass.lock);
+    g_bypass.test_send_fn = fn;
+    pthread_mutex_unlock(&g_bypass.lock);
+}
+#endif
 
-static const uint8_t GECIT_FAKE_CLIENT_HELLO[] = {
-    0x16, 0x03, 0x01, 0x00, 0x46, 0x01, 0x00, 0x00, 0x42, 0x03, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x13, 0x01, 0x01, 0x00, 0x00, 0x17, 0x00, 0x00, 0x00, 0x13, 0x00, 0x11, 0x00, 0x00, 0x0E, 0x77, 0x77, 0x77, 0x2E, 0x67, 0x6F, 0x6F, 0x67, 0x6C, 0x65, 0x2E, 0x63, 0x6F, 0x6D
-};
-
-/**
- * Initialize DPI bypass
- */
 void dpi_bypass_init(DpiBypassSettings* settings) {
     pthread_mutex_lock(&g_bypass.lock);
-    
     if (settings != NULL) {
         memcpy(&g_bypass.settings, settings, sizeof(DpiBypassSettings));
     }
-    
     memset(&g_bypass.stats, 0, sizeof(DpiBypassStats));
     memset(g_bypass.desync_flows, 0, sizeof(g_bypass.desync_flows));
     g_bypass.desync_flow_cursor = 0;
-    
-    LOGI("DPI bypass initialized: method=%d, split_size=%d, delay=%d",
+    LOGI("DPI bypass initialized: method=%d, split_size=%u, delay=%u, fake_ttl=%u",
          g_bypass.settings.method,
          g_bypass.settings.first_packet_size,
-         g_bypass.settings.split_delay_ms);
-    
+         g_bypass.settings.split_delay_ms,
+         g_bypass.settings.fake_ttl);
     pthread_mutex_unlock(&g_bypass.lock);
 }
 
-/**
- * Update settings
- */
 void dpi_bypass_update_settings(DpiBypassSettings* settings) {
     if (settings == NULL) return;
-    
     pthread_mutex_lock(&g_bypass.lock);
     memcpy(&g_bypass.settings, settings, sizeof(DpiBypassSettings));
     pthread_mutex_unlock(&g_bypass.lock);
-    
     LOGI("DPI bypass settings updated: method=%d", settings->method);
 }
 
-/**
- * Get current settings
- */
 DpiBypassSettings* dpi_bypass_get_settings(void) {
     return &g_bypass.settings;
 }
 
-// Helper to format TCP flags
-static const char* tcp_flags_str(struct tcphdr* tcp) {
-    static char buf[32];
-    snprintf(buf, sizeof(buf), "%s%s%s%s%s%s",
-             tcp->syn ? "SYN " : "",
-             tcp->ack ? "ACK " : "",
-             tcp->psh ? "PSH " : "",
-             tcp->fin ? "FIN " : "",
-             tcp->rst ? "RST " : "",
-             tcp->urg ? "URG " : "");
-    return buf;
+static bool populate_packet_meta(const NfqueuePacket* in, NfqueuePacket* out) {
+    if (in == NULL || in->payload == NULL || in->payload_len < 20) return false;
+    *out = *in;
+
+    uint8_t ver = (in->payload[0] >> 4) & 0x0F;
+    if (ver == 4) {
+        uint32_t ihl = (uint32_t)(in->payload[0] & 0x0F) * 4;
+        if (ihl < 20 || ihl > in->payload_len) return false;
+        out->ip_version = 4;
+        out->l4_offset = ihl;
+        out->protocol = in->payload[9];
+        memcpy(&out->src_ip, in->payload + 12, 4);
+        memcpy(&out->dst_ip, in->payload + 16, 4);
+    } else if (ver == 6 && in->payload_len >= 40) {
+        out->ip_version = 6;
+        memcpy(out->src_ip6, in->payload + 8, 16);
+        memcpy(out->dst_ip6, in->payload + 24, 16);
+
+        if (out->l4_offset < 40 || out->l4_offset > in->payload_len) {
+            uint8_t next_hdr = in->payload[6];
+            uint32_t offset = 40;
+            for (int ext = 0; ext < 8; ext++) {
+                if (next_hdr == 0 || next_hdr == 43 || next_hdr == 60) {
+                    if (offset + 2 > in->payload_len) return false;
+                    uint32_t hdr_len = (uint32_t)(in->payload[offset + 1] + 1) * 8;
+                    if (offset + hdr_len > in->payload_len) return false;
+                    next_hdr = in->payload[offset];
+                    offset += hdr_len;
+                } else if (next_hdr == 44) {
+                    if (offset + 8 > in->payload_len) return false;
+                    uint16_t frag_off = ((uint16_t)in->payload[offset + 2] << 8) | in->payload[offset + 3];
+                    if ((frag_off & 0xFFF8) != 0) return false;
+                    next_hdr = in->payload[offset];
+                    offset += 8;
+                } else {
+                    break;
+                }
+            }
+            out->protocol = next_hdr;
+            out->l4_offset = offset;
+        }
+    } else {
+        return false;
+    }
+
+    if ((out->protocol == IPPROTO_TCP || out->protocol == IPPROTO_UDP) &&
+        out->l4_offset + 4 <= out->payload_len) {
+        out->src_port = ((uint16_t)out->payload[out->l4_offset] << 8) | out->payload[out->l4_offset + 1];
+        out->dst_port = ((uint16_t)out->payload[out->l4_offset + 2] << 8) | out->payload[out->l4_offset + 3];
+    }
+    return true;
 }
 
-// Packet counter for logging
-static uint64_t g_pkt_id = 0;
+static void fill_flow_addrs(const NfqueuePacket* pkt, uint8_t src[16], uint8_t dst[16]) {
+    memset(src, 0, 16);
+    memset(dst, 0, 16);
+    if (pkt->ip_version == 4) {
+        memcpy(src, &pkt->src_ip, 4);
+        memcpy(dst, &pkt->dst_ip, 4);
+    } else if (pkt->ip_version == 6) {
+        memcpy(src, pkt->src_ip6, 16);
+        memcpy(dst, pkt->dst_ip6, 16);
+    }
+}
 
-
-static bool desync_same_flow(const DesyncFlowEntry* entry, struct iphdr* ip, struct tcphdr* tcp) {
+static bool desync_same_flow(const DesyncFlowEntry* entry, const NfqueuePacket* pkt,
+                             const uint8_t src[16], const uint8_t dst[16]) {
     return entry->used &&
-           entry->src_ip == ip->saddr &&
-           entry->dst_ip == ip->daddr &&
-           entry->src_port == tcp->source &&
-           entry->dst_port == tcp->dest;
+           entry->ip_version == pkt->ip_version &&
+           entry->src_port == pkt->src_port &&
+           entry->dst_port == pkt->dst_port &&
+           memcmp(entry->src_ip, src, 16) == 0 &&
+           memcmp(entry->dst_ip, dst, 16) == 0;
 }
 
-/**
- * Per-connection guard for root NFQUEUE raw injection.
- *
- * The original packet is dropped after successful raw fragment injection. If the
- * same ClientHello/payload is later retransmitted, desyncing it again can create
- * duplicate out-of-order fragments and destabilize TLS. Track recent TCP flows
- * and only inject once per connection; later matching payloads are accepted so
- * TCP can recover normally.
- */
-static bool desync_flow_should_inject(struct iphdr* ip, struct tcphdr* tcp, uint64_t pkt_id) {
+static bool desync_flow_should_inject(const NfqueuePacket* pkt, const struct tcphdr* tcp, uint64_t pkt_id) {
+    (void)pkt_id;
+    uint8_t src[16], dst[16];
+    fill_flow_addrs(pkt, src, dst);
     time_t now = time(NULL);
     uint32_t seq = ntohl(tcp->seq);
     int free_slot = -1;
@@ -199,26 +277,19 @@ static bool desync_flow_should_inject(struct iphdr* ip, struct tcphdr* tcp, uint
             if (free_slot < 0) free_slot = i;
             continue;
         }
-
         if ((now - entry->last_seen) > DESYNC_FLOW_TTL_SEC) {
             entry->used = false;
             if (free_slot < 0) free_slot = i;
             continue;
         }
-
         if (entry->last_seen < oldest_seen) {
             oldest_seen = entry->last_seen;
             oldest_slot = i;
         }
-
-        if (desync_same_flow(entry, ip, tcp)) {
+        if (desync_same_flow(entry, pkt, src, dst)) {
             entry->last_seen = now;
-            LOGI("[PKT#%llu] DESYNC-GUARD: already injected flow %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u first_seq=%u current_seq=%u; accepting original",
-                 (unsigned long long)pkt_id,
-                 ip->saddr & 0xFF, (ip->saddr >> 8) & 0xFF, (ip->saddr >> 16) & 0xFF, (ip->saddr >> 24) & 0xFF,
-                 ntohs(tcp->source),
-                 ip->daddr & 0xFF, (ip->daddr >> 8) & 0xFF, (ip->daddr >> 16) & 0xFF, (ip->daddr >> 24) & 0xFF,
-                 ntohs(tcp->dest), entry->first_seq, seq);
+            LOGD("[PKT#%llu] DESYNC-GUARD: already injected flow (v%u %u->%u, seq=%u); accepting",
+                 (unsigned long long)pkt_id, pkt->ip_version, pkt->src_port, pkt->dst_port, seq);
             pthread_mutex_unlock(&g_bypass.lock);
             return false;
         }
@@ -230,26 +301,26 @@ static bool desync_flow_should_inject(struct iphdr* ip, struct tcphdr* tcp, uint
     }
 
     DesyncFlowEntry* entry = &g_bypass.desync_flows[slot];
-    entry->src_ip = ip->saddr;
-    entry->dst_ip = ip->daddr;
-    entry->src_port = tcp->source;
-    entry->dst_port = tcp->dest;
+    entry->ip_version = pkt->ip_version;
+    memcpy(entry->src_ip, src, 16);
+    memcpy(entry->dst_ip, dst, 16);
+    entry->src_port = pkt->src_port;
+    entry->dst_port = pkt->dst_port;
     entry->first_seq = seq;
     entry->last_seen = now;
     entry->used = true;
-
-    LOGI("[PKT#%llu] DESYNC-GUARD: first payload for flow, injecting once (seq=%u, slot=%d)",
-         (unsigned long long)pkt_id, seq, slot);
 
     pthread_mutex_unlock(&g_bypass.lock);
     return true;
 }
 
-static void desync_flow_forget(struct iphdr* ip, struct tcphdr* tcp) {
+static void desync_flow_forget(const NfqueuePacket* pkt) {
+    uint8_t src[16], dst[16];
+    fill_flow_addrs(pkt, src, dst);
     pthread_mutex_lock(&g_bypass.lock);
     for (int i = 0; i < MAX_DESYNC_FLOWS; i++) {
         DesyncFlowEntry* entry = &g_bypass.desync_flows[i];
-        if (desync_same_flow(entry, ip, tcp)) {
+        if (desync_same_flow(entry, pkt, src, dst)) {
             entry->used = false;
             break;
         }
@@ -257,1004 +328,816 @@ static void desync_flow_forget(struct iphdr* ip, struct tcphdr* tcp) {
     pthread_mutex_unlock(&g_bypass.lock);
 }
 
-/**
- * Main packet processing callback
- */
+static bool has_raw_sender(void) {
+#ifdef NETRIX_HOST_TEST
+    if (g_bypass.test_send_fn != NULL) return true;
+#endif
+    return g_bypass.raw_socket_initialized;
+}
+
 NfqueueVerdict dpi_bypass_process_packet(NfqueuePacket* packet, void* user_data) {
     (void)user_data;
-    
-    uint64_t pkt_id = ++g_pkt_id;
-    
-    if (packet == NULL || packet->payload == NULL || packet->payload_len < 40) {
-        LOGD("[PKT#%llu] SKIP: Invalid packet (null or too small)", (unsigned long long)pkt_id);
+    uint64_t pkt_id = __sync_add_and_fetch(&g_pkt_id, 1);
+
+    NfqueuePacket meta;
+    if (!populate_packet_meta(packet, &meta)) {
         return NFQUEUE_ACCEPT;
     }
-    
+
+    DpiBypassSettings cfg;
     pthread_mutex_lock(&g_bypass.lock);
     g_bypass.stats.packets_total++;
-    g_bypass.stats.bytes_total += packet->payload_len;
+    g_bypass.stats.bytes_total += meta.payload_len;
+    cfg = g_bypass.settings;
     pthread_mutex_unlock(&g_bypass.lock);
-    
-    // Parse IP header
-    struct iphdr* ip = (struct iphdr*)packet->payload;
-    if (ip->version != 4) {
-        LOGD("[PKT#%llu] SKIP: Not IPv4 (version=%d)", (unsigned long long)pkt_id, ip->version);
-        return NFQUEUE_ACCEPT;  // Only IPv4 supported
-    }
-    
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    if (ip_hdr_len < 20 || packet->payload_len < ip_hdr_len) {
-        LOGD("[PKT#%llu] SKIP: Invalid IP header", (unsigned long long)pkt_id);
-        return NFQUEUE_ACCEPT;
-    }
-    
-    // Log packet info
-    LOGI("[PKT#%llu] %d.%d.%d.%d:%d -> %d.%d.%d.%d:%d proto=%d len=%u",
-         (unsigned long long)pkt_id,
-         (ip->saddr) & 0xFF, (ip->saddr >> 8) & 0xFF,
-         (ip->saddr >> 16) & 0xFF, (ip->saddr >> 24) & 0xFF,
-         packet->src_port,
-         (ip->daddr) & 0xFF, (ip->daddr >> 8) & 0xFF,
-         (ip->daddr >> 16) & 0xFF, (ip->daddr >> 24) & 0xFF,
-         packet->dst_port,
-         ip->protocol, packet->payload_len);
-    
-    // Block QUIC if enabled
-    if (g_bypass.settings.block_quic && ip->protocol == IPPROTO_UDP) {
-        if (packet->dst_port == 443 || packet->dst_port == 80) {
-            LOGI("[PKT#%llu] DROP: QUIC blocked (UDP port %d)",
-                 (unsigned long long)pkt_id, packet->dst_port);
-            
-            pthread_mutex_lock(&g_bypass.lock);
-            g_bypass.stats.packets_dropped++;
-            pthread_mutex_unlock(&g_bypass.lock);
-            
-            return NFQUEUE_DROP;
-        }
-    }
-    
-    // Only process TCP
-    if (ip->protocol != IPPROTO_TCP) {
-        LOGD("[PKT#%llu] ACCEPT: Not TCP (proto=%d)", (unsigned long long)pkt_id, ip->protocol);
-        return NFQUEUE_ACCEPT;
-    }
-    
-    // Parse TCP header
-    struct tcphdr* tcp = (struct tcphdr*)(packet->payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    if (tcp_hdr_len < 20 || packet->payload_len < ip_hdr_len + tcp_hdr_len) {
-        LOGD("[PKT#%llu] ACCEPT: Invalid TCP header", (unsigned long long)pkt_id);
-        return NFQUEUE_ACCEPT;
-    }
-    
-    // Check if there's TCP payload
-    uint32_t tcp_data_len = packet->payload_len - ip_hdr_len - tcp_hdr_len;
-    
-    // Log TCP details
-    LOGI("[PKT#%llu] TCP: port=%d flags=[%s] seq=%u ack=%u data_len=%u",
-         (unsigned long long)pkt_id,
-         packet->dst_port,
-         tcp_flags_str(tcp),
-         ntohl(tcp->seq),
-         ntohl(tcp->ack_seq),
-         tcp_data_len);
-    
-    if (tcp->fin || tcp->rst) {
-        desync_flow_forget(ip, tcp);
+
+    // Block QUIC if enabled (fallback in case UDP/443 lands in NFQUEUE)
+    if (cfg.block_quic && meta.protocol == IPPROTO_UDP && meta.dst_port == 443) {
+        pthread_mutex_lock(&g_bypass.lock);
+        g_bypass.stats.packets_dropped++;
+        pthread_mutex_unlock(&g_bypass.lock);
+        return NFQUEUE_DROP;
     }
 
+    if (meta.protocol != IPPROTO_TCP) {
+        return NFQUEUE_ACCEPT;
+    }
+
+    if (meta.l4_offset + sizeof(struct tcphdr) > meta.payload_len) {
+        return NFQUEUE_ACCEPT;
+    }
+
+    const struct tcphdr* tcp = (const struct tcphdr*)(meta.payload + meta.l4_offset);
+    uint32_t tcp_hdr_len = (uint32_t)tcp->doff * 4;
+    if (tcp_hdr_len < 20 || meta.l4_offset + tcp_hdr_len > meta.payload_len) {
+        return NFQUEUE_ACCEPT;
+    }
+
+    // Clear stale flow guard entry on SYN (port reuse), FIN, or RST.
+    if (tcp->syn || tcp->fin || tcp->rst) {
+        desync_flow_forget(&meta);
+    }
+
+    uint32_t tcp_data_len = meta.payload_len - meta.l4_offset - tcp_hdr_len;
     if (tcp_data_len == 0) {
-        LOGD("[PKT#%llu] ACCEPT: No TCP payload (control packet)", (unsigned long long)pkt_id);
-        return NFQUEUE_ACCEPT;  // No data to process
-    }
-    
-    // Check if we should bypass
-    char hostname[MAX_HOSTNAME_LEN] = {0};
-    if (!should_bypass(packet, hostname, sizeof(hostname))) {
-        LOGI("[PKT#%llu] ACCEPT: Bypass not needed (host=%s)", 
-             (unsigned long long)pkt_id, hostname[0] ? hostname : "N/A");
-        return NFQUEUE_ACCEPT;
-    }
-    
-    if (!desync_flow_should_inject(ip, tcp, pkt_id)) {
         return NFQUEUE_ACCEPT;
     }
 
-    LOGI("[PKT#%llu] >>> BYPASS: %s -> %s (method=%d, data=%u bytes)", 
-         (unsigned long long)pkt_id,
-         hostname[0] ? hostname : "unknown",
-         packet->dst_port == 443 ? "HTTPS" : "HTTP",
-         g_bypass.settings.method,
-         tcp_data_len);
-    
-    // Initialize raw socket if needed
-    if (!g_bypass.raw_socket_initialized) {
+    bool is_tls = false;
+    char hostname[MAX_HOSTNAME_LEN] = {0};
+    if (!should_bypass(&meta, &is_tls, hostname, sizeof(hostname))) {
+        return NFQUEUE_ACCEPT;
+    }
+
+    if (!desync_flow_should_inject(&meta, tcp, pkt_id)) {
+        return NFQUEUE_ACCEPT;
+    }
+
+    if (!has_raw_sender()) {
         if (dpi_raw_socket_init() < 0) {
             LOGE("Failed to initialize raw socket, falling back to ACCEPT");
-            desync_flow_forget(ip, tcp);
+            desync_flow_forget(&meta);
             return NFQUEUE_ACCEPT;
         }
     }
-    
-    // Apply bypass method using raw socket injection
+
+    LOGI("[PKT#%llu] BYPASS v%u %s:%u -> port %u (method=%d, data=%u, mark=0x%x, outdev=%u)",
+         (unsigned long long)pkt_id,
+         meta.ip_version,
+         hostname[0] ? hostname : "unknown",
+         meta.src_port,
+         meta.dst_port,
+         cfg.method,
+         tcp_data_len,
+         meta.mark,
+         meta.outdev);
+
     int result = -1;
-    
-    switch (g_bypass.settings.method) {
+    switch (cfg.method) {
         case BYPASS_GECIT_FAKE:
-            if (packet->dst_port != 443) {
-                LOGD("[GECIT-FAKE] SKIP: method is HTTPS-only, accepting original");
-                desync_flow_forget(ip, tcp);
-                return NFQUEUE_ACCEPT;
-            }
-            result = apply_gecit_fake_client_hello(packet->payload, packet->payload_len, packet->dst_ip);
-            if (result == 0) {
-                pthread_mutex_lock(&g_bypass.lock);
-                g_bypass.stats.packets_bypassed++;
-                pthread_mutex_unlock(&g_bypass.lock);
-                LOGI("[GECIT-FAKE] Fake ClientHello sent; accepting original ClientHello");
-                return NFQUEUE_ACCEPT;
-            }
+            result = apply_fake_client_hello_and_split(&meta, is_tls, &cfg, false, pkt_id);
+            break;
+
+        case BYPASS_FAKE:
+            result = apply_fake_client_hello_and_split(&meta, is_tls, &cfg, true, pkt_id);
             break;
 
         case BYPASS_SPLIT:
-            result = apply_split_with_injection(packet->payload, packet->payload_len, 
-                                                packet->dst_ip, false);
+            result = apply_split_with_injection(&meta, is_tls, &cfg, false);
             break;
-            
+
         case BYPASS_SPLIT_REVERSE:
-            result = apply_split_with_injection(packet->payload, packet->payload_len, 
-                                                packet->dst_ip, true);
+            result = apply_split_with_injection(&meta, is_tls, &cfg, true);
             break;
-            
+
         case BYPASS_DISORDER:
-            result = apply_disorder_with_injection(packet->payload, packet->payload_len, 
-                                                   packet->dst_ip, false);
+            result = apply_disorder_with_injection(&meta, is_tls, &cfg, false);
             break;
-            
+
         case BYPASS_DISORDER_REVERSE:
-            result = apply_disorder_with_injection(packet->payload, packet->payload_len, 
-                                                   packet->dst_ip, true);
+            result = apply_disorder_with_injection(&meta, is_tls, &cfg, true);
             break;
-            
+
         default:
+            desync_flow_forget(&meta);
             return NFQUEUE_ACCEPT;
     }
-    
+
     if (result == 0) {
         pthread_mutex_lock(&g_bypass.lock);
         g_bypass.stats.packets_bypassed++;
         pthread_mutex_unlock(&g_bypass.lock);
-        
-        // DROP original packet - we sent our own fragments
         return NFQUEUE_DROP;
     }
-    
-    // Injection failed, accept original packet and clear the guard entry so a
-    // later retransmit can try again instead of being permanently bypassed.
-    desync_flow_forget(ip, tcp);
-    LOGD("Injection failed, accepting original packet");
+
+    desync_flow_forget(&meta);
     return NFQUEUE_ACCEPT;
 }
 
-/**
- * Check if packet should be bypassed
- */
-static bool should_bypass(NfqueuePacket* packet, char* hostname, int hostname_len) {
-    bool is_https = (packet->dst_port == 443);
-    bool is_http = (packet->dst_port == 80);
-    
-    LOGD("[BYPASS-CHECK] port=%d, is_https=%d, is_http=%d", 
-         packet->dst_port, is_https, is_http);
-    
-    // Check port settings
-    if (is_https && !g_bypass.settings.desync_https) {
-        LOGD("[BYPASS-CHECK] SKIP: HTTPS desync disabled");
-        return false;
-    }
-    if (is_http && !g_bypass.settings.desync_http) {
-        LOGD("[BYPASS-CHECK] SKIP: HTTP desync disabled");
-        return false;
-    }
-    if (!is_https && !is_http) {
-        LOGD("[BYPASS-CHECK] SKIP: Not HTTP/HTTPS port");
-        return false;
-    }
-    
-    // Get TCP data
-    struct iphdr* ip = (struct iphdr*)packet->payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    struct tcphdr* tcp = (struct tcphdr*)(packet->payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    uint8_t* tcp_data = packet->payload + ip_hdr_len + tcp_hdr_len;
-    uint32_t tcp_data_len = packet->payload_len - ip_hdr_len - tcp_hdr_len;
-    
-    // For HTTPS, check if TLS ClientHello
-    if (is_https) {
-        bool is_client_hello = dpi_is_tls_client_hello(tcp_data, tcp_data_len);
-        LOGD("[BYPASS-CHECK] TLS check: data[0]=0x%02X, data[5]=0x%02X, is_client_hello=%d",
-             tcp_data_len > 0 ? tcp_data[0] : 0,
-             tcp_data_len > 5 ? tcp_data[5] : 0,
-             is_client_hello);
-        
-        if (!is_client_hello) {
-            LOGD("[BYPASS-CHECK] SKIP: Not TLS ClientHello");
-            return false;
+static bool is_http_request(const uint8_t* data, uint32_t len) {
+    if (data == NULL || len < 4) return false;
+    static const char* const methods[] = {
+        "GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "CONNECT ", "PATCH "
+    };
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        size_t mlen = strlen(methods[i]);
+        if (len >= mlen && memcmp(data, methods[i], mlen) == 0) {
+            return true;
         }
-        
-        int sni_len = dpi_extract_sni(tcp_data, tcp_data_len, hostname, hostname_len);
-        LOGI("[BYPASS-CHECK] SNI extracted: '%s' (len=%d)", 
-             hostname[0] ? hostname : "(empty)", sni_len);
-    } else {
-        // Extract HTTP Host header
-        LOGD("[BYPASS-CHECK] Searching for HTTP Host header...");
-        const char* host_start = memmem(tcp_data, tcp_data_len, "Host:", 5);
-        if (host_start == NULL) {
-            host_start = memmem(tcp_data, tcp_data_len, "host:", 5);
+    }
+    return false;
+}
+
+static uint32_t find_http_header_end(const uint8_t* data, uint32_t len) {
+    for (uint32_t i = 0; i + 3 < len; i++) {
+        if (data[i] == '\r' && data[i + 1] == '\n' && data[i + 2] == '\r' && data[i + 3] == '\n') {
+            return i + 2;
         }
-        if (host_start != NULL) {
-            host_start += 5;
-            while (*host_start == ' ') host_start++;
-            const char* host_end = strchr(host_start, '\r');
-            if (host_end == NULL) host_end = strchr(host_start, '\n');
-            if (host_end != NULL) {
-                int len = host_end - host_start;
-                if (len > 0 && len < hostname_len) {
-                    strncpy(hostname, host_start, len);
-                    hostname[len] = '\0';
+    }
+    return len;
+}
+
+static bool find_http_host(const uint8_t* data, uint32_t len,
+                           uint32_t* val_start, uint32_t* val_len,
+                           char* host_buf, uint32_t host_buf_len) {
+    if (data == NULL || len < 6) return false;
+    uint32_t header_end = find_http_header_end(data, len);
+    uint32_t line_start = 0;
+
+    while (line_start < header_end) {
+        const uint8_t* nl = (const uint8_t*)memchr(data + line_start, '\n', header_end - line_start);
+        uint32_t line_end = (nl != NULL) ? (uint32_t)(nl - data) : header_end;
+        uint32_t eff_end = line_end;
+        if (eff_end > line_start && data[eff_end - 1] == '\r') {
+            eff_end--;
+        }
+
+        if (eff_end - line_start >= 5 && strncasecmp((const char*)(data + line_start), "Host:", 5) == 0) {
+            uint32_t vs = line_start + 5;
+            while (vs < eff_end && (data[vs] == ' ' || data[vs] == '\t')) vs++;
+            uint32_t ve = eff_end;
+            while (ve > vs && (data[ve - 1] == ' ' || data[ve - 1] == '\t')) ve--;
+
+            if (ve > vs) {
+                if (val_start != NULL) *val_start = vs;
+                if (val_len != NULL) *val_len = ve - vs;
+
+                if (host_buf != NULL && host_buf_len > 0) {
+                    uint32_t copy_len = ve - vs;
+                    const uint8_t* val = data + vs;
+                    if (val[0] == '[') {
+                        const uint8_t* close_b = (const uint8_t*)memchr(val, ']', copy_len);
+                        if (close_b != NULL && close_b > val + 1) {
+                            val++;
+                            copy_len = (uint32_t)(close_b - val);
+                        }
+                    } else {
+                        const uint8_t* colon = (const uint8_t*)memchr(val, ':', copy_len);
+                        if (colon != NULL) {
+                            copy_len = (uint32_t)(colon - val);
+                        }
+                    }
+                    if (copy_len >= host_buf_len) copy_len = host_buf_len - 1;
+                    memcpy(host_buf, val, copy_len);
+                    host_buf[copy_len] = '\0';
                 }
+                return true;
             }
-            LOGI("[BYPASS-CHECK] HTTP Host: '%s'", hostname);
-        } else {
-            LOGD("[BYPASS-CHECK] No Host header found");
-            // Log first 50 bytes of HTTP request for debugging
-            char preview[51];
-            int preview_len = tcp_data_len > 50 ? 50 : tcp_data_len;
-            memcpy(preview, tcp_data, preview_len);
-            preview[preview_len] = '\0';
-            // Replace non-printable chars
-            for (int i = 0; i < preview_len; i++) {
-                if (preview[i] < 32 || preview[i] > 126) preview[i] = '.';
-            }
-            LOGD("[BYPASS-CHECK] HTTP preview: %s", preview);
         }
+
+        if (nl == NULL) break;
+        line_start = line_end + 1;
     }
-    
-    // Check whitelist
-    if (hostname[0] != '\0' && dpi_is_whitelisted(hostname)) {
-        LOGI("[BYPASS-CHECK] SKIP: Whitelisted host '%s'", hostname);
+
+    return false;
+}
+
+static void mix_http_host_header(uint8_t* data, uint32_t len) {
+    if (data == NULL || len < 6) return;
+    uint32_t header_end = find_http_header_end(data, len);
+    uint32_t line_start = 0;
+
+    while (line_start < header_end) {
+        const uint8_t* nl = (const uint8_t*)memchr(data + line_start, '\n', header_end - line_start);
+        uint32_t line_end = (nl != NULL) ? (uint32_t)(nl - data) : header_end;
+        if (line_end - line_start >= 5 && strncasecmp((const char*)(data + line_start), "Host:", 5) == 0) {
+            memcpy(data + line_start, "hoSt:", 5);
+            return;
+        }
+        if (nl == NULL) break;
+        line_start = line_end + 1;
+    }
+}
+
+static bool compute_desync_region(const uint8_t* tcp_data, uint32_t tcp_data_len,
+                                  bool is_tls, uint32_t* region_start, uint32_t* region_len) {
+    *region_start = 0;
+    *region_len = 0;
+
+    if (is_tls) {
+        char sni[MAX_HOSTNAME_LEN] = {0};
+        int sni_len = dpi_extract_sni(tcp_data, tcp_data_len, sni, sizeof(sni));
+        if (sni_len > 1) {
+            const uint8_t* pos = (const uint8_t*)memmem(tcp_data, tcp_data_len, sni, (size_t)sni_len);
+            if (pos != NULL) {
+                *region_start = (uint32_t)(pos - tcp_data);
+                *region_len = (uint32_t)sni_len;
+                return true;
+            }
+        }
         return false;
     }
-    
-    LOGI("[BYPASS-CHECK] PROCEED: Will apply bypass for '%s'", 
-         hostname[0] ? hostname : "unknown");
+
+    uint32_t val_start = 0, val_len = 0;
+    if (find_http_host(tcp_data, tcp_data_len, &val_start, &val_len, NULL, 0) && val_len > 1) {
+        *region_start = val_start;
+        *region_len = val_len;
+        return true;
+    }
+    return false;
+}
+
+static bool should_bypass(const NfqueuePacket* pkt, bool* out_is_tls,
+                          char* hostname, uint32_t hostname_len) {
+    const struct tcphdr* tcp = (const struct tcphdr*)(pkt->payload + pkt->l4_offset);
+    uint32_t tcp_hdr_len = (uint32_t)tcp->doff * 4;
+    const uint8_t* tcp_data = pkt->payload + pkt->l4_offset + tcp_hdr_len;
+    uint32_t tcp_data_len = pkt->payload_len - pkt->l4_offset - tcp_hdr_len;
+
+    bool is_tls = dpi_is_tls_client_hello(tcp_data, tcp_data_len);
+    bool is_http = !is_tls && is_http_request(tcp_data, tcp_data_len);
+    *out_is_tls = is_tls;
+
+    DpiBypassSettings cfg;
+    pthread_mutex_lock(&g_bypass.lock);
+    cfg = g_bypass.settings;
+    pthread_mutex_unlock(&g_bypass.lock);
+
+    if (is_tls) {
+        if (!cfg.desync_https) return false;
+        (void)dpi_extract_sni(tcp_data, tcp_data_len, hostname, hostname_len);
+    } else if (is_http) {
+        if (!cfg.desync_http) return false;
+        (void)find_http_host(tcp_data, tcp_data_len, NULL, NULL, hostname, hostname_len);
+    } else {
+        return false;
+    }
+
+    if (hostname[0] != '\0' && dpi_is_whitelisted(hostname)) {
+        LOGI("SKIP: whitelisted host '%s'", hostname);
+        return false;
+    }
+
     return true;
 }
 
-/**
- * Apply SPLIT bypass - sends first N bytes as separate fragment
- */
-static uint8_t* apply_split(uint8_t* payload, uint32_t len, uint32_t* new_len) {
-    // For true kernel-level fragmentation, we modify the TCP sequence
-    // This implementation modifies the first packet size
-    
-    struct iphdr* ip = (struct iphdr*)payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    struct tcphdr* tcp = (struct tcphdr*)(payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    uint8_t* tcp_data = payload + ip_hdr_len + tcp_hdr_len;
-    uint32_t tcp_data_len = len - ip_hdr_len - tcp_hdr_len;
-    
-    uint16_t split_pos = g_bypass.settings.first_packet_size;
-    if (split_pos >= tcp_data_len) {
-        split_pos = tcp_data_len > 1 ? 1 : tcp_data_len;
-    }
-    
-    // Create new packet with only first fragment
-    uint32_t new_packet_len = ip_hdr_len + tcp_hdr_len + split_pos;
-    uint8_t* new_packet = (uint8_t*)malloc(new_packet_len);
-    if (new_packet == NULL) return NULL;
-    
-    memcpy(new_packet, payload, ip_hdr_len + tcp_hdr_len);
-    memcpy(new_packet + ip_hdr_len + tcp_hdr_len, tcp_data, split_pos);
-    
-    // Update IP total length
-    struct iphdr* new_ip = (struct iphdr*)new_packet;
-    new_ip->tot_len = htons(new_packet_len);
-    new_ip->check = 0;
-    new_ip->check = calculate_ip_checksum(new_ip);
-    
-    // Update TCP checksum
-    struct tcphdr* new_tcp = (struct tcphdr*)(new_packet + ip_hdr_len);
-    new_tcp->check = 0;
-    new_tcp->check = calculate_tcp_checksum(new_ip, new_tcp,
-                                            new_packet + ip_hdr_len + tcp_hdr_len,
-                                            split_pos);
-    
-    *new_len = new_packet_len;
-    return new_packet;
+static void micro_delay_for_raw(uint32_t configured_ms) {
+    if (configured_ms == 0) return;
+    // Raw injected fragments are independent IP datagrams (no Nagle coalescing).
+    // Never stall the single-threaded NFQUEUE loop for tens of milliseconds.
+    usleep(MAX_RAW_MICRO_DELAY_US);
 }
 
-/**
- * Apply SPLIT_REVERSE - sends second fragment first
- * Note: True reverse fragmentation requires sequence manipulation
- */
-static uint8_t* apply_split_reverse(uint8_t* payload, uint32_t len, uint32_t* new_len) {
-    // Similar to split but we mark the packet for reverse order
-    // The actual reordering happens at packet injection level
-    return apply_split(payload, len, new_len);
-}
+static uint8_t* create_tcp_fragment(const NfqueuePacket* orig_pkt,
+                                    const uint8_t* tcp_data, uint32_t tcp_data_len,
+                                    uint32_t seq_offset, uint16_t frag_index,
+                                    bool is_last_frag, uint32_t* out_len) {
+    if (orig_pkt == NULL || orig_pkt->payload == NULL) return NULL;
+    if (orig_pkt->ip_version != 4 && orig_pkt->ip_version != 6) return NULL;
 
-/**
- * Apply DISORDER - splits into multiple small fragments
- */
-static uint8_t* apply_disorder(uint8_t* payload, uint32_t len, uint32_t* new_len) {
-    struct iphdr* ip = (struct iphdr*)payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    struct tcphdr* tcp = (struct tcphdr*)(payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    uint8_t* tcp_data = payload + ip_hdr_len + tcp_hdr_len;
-    uint32_t tcp_data_len = len - ip_hdr_len - tcp_hdr_len;
-    
-    uint8_t count = g_bypass.settings.split_count;
-    if (count < 2) count = 2;
-    if (count > 20) count = 20;
-    
-    uint32_t chunk_size = tcp_data_len / count;
-    if (chunk_size < 1) chunk_size = 1;
-    
-    // Create packet with only first chunk
-    uint32_t first_chunk = chunk_size;
-    if (first_chunk > tcp_data_len) first_chunk = tcp_data_len;
-    
-    uint32_t new_packet_len = ip_hdr_len + tcp_hdr_len + first_chunk;
-    uint8_t* new_packet = (uint8_t*)malloc(new_packet_len);
-    if (new_packet == NULL) return NULL;
-    
-    memcpy(new_packet, payload, ip_hdr_len + tcp_hdr_len);
-    memcpy(new_packet + ip_hdr_len + tcp_hdr_len, tcp_data, first_chunk);
-    
-    // Update headers
-    struct iphdr* new_ip = (struct iphdr*)new_packet;
-    new_ip->tot_len = htons(new_packet_len);
-    new_ip->check = 0;
-    new_ip->check = calculate_ip_checksum(new_ip);
-    
-    struct tcphdr* new_tcp = (struct tcphdr*)(new_packet + ip_hdr_len);
-    new_tcp->check = 0;
-    new_tcp->check = calculate_tcp_checksum(new_ip, new_tcp,
-                                            new_packet + ip_hdr_len + tcp_hdr_len,
-                                            first_chunk);
-    
-    *new_len = new_packet_len;
-    return new_packet;
-}
+    uint32_t l4_offset = orig_pkt->l4_offset;
+    if (l4_offset + sizeof(struct tcphdr) > orig_pkt->payload_len) return NULL;
 
-/**
- * Apply DISORDER_REVERSE - sends fragments in reverse order
- */
-static uint8_t* apply_disorder_reverse(uint8_t* payload, uint32_t len, uint32_t* new_len) {
-    // Similar approach, marked for reverse processing
-    return apply_disorder(payload, len, new_len);
-}
+    const struct tcphdr* orig_tcp = (const struct tcphdr*)(orig_pkt->payload + l4_offset);
+    uint32_t tcp_hdr_len = (uint32_t)orig_tcp->doff * 4;
+    if (tcp_hdr_len < 20 || l4_offset + tcp_hdr_len > orig_pkt->payload_len) return NULL;
 
-// ============================================================================
-// Injection-based bypass functions (send via raw socket)
-// ============================================================================
-
-/**
- * Delay in milliseconds
- */
-static void delay_ms(uint32_t ms) {
-    if (ms == 0) return;
-    struct timespec ts;
-    ts.tv_sec = ms / 1000;
-    ts.tv_nsec = (ms % 1000) * 1000000;
-    nanosleep(&ts, NULL);
-}
-
-/**
- * Create a TCP fragment packet from original packet
- * @param orig_packet Original IP packet
- * @param orig_len Original packet length
- * @param tcp_data TCP payload data for this fragment
- * @param tcp_data_len Length of TCP payload
- * @param seq_offset Offset to add to sequence number
- * @param out_len Output: length of new packet
- * @return Allocated packet (caller must free) or NULL on error
- */
-static uint8_t* create_tcp_fragment(uint8_t* orig_packet, uint32_t orig_len,
-                                    uint8_t* tcp_data, uint32_t tcp_data_len,
-                                    uint32_t seq_offset, uint32_t* out_len) {
-    if (orig_packet == NULL || orig_len < 40) {
-        LOGE("[FRAGMENT] ERROR: Invalid original packet");
-        return NULL;
-    }
-    
-    struct iphdr* orig_ip = (struct iphdr*)orig_packet;
-    uint32_t ip_hdr_len = orig_ip->ihl * 4;
-    struct tcphdr* orig_tcp = (struct tcphdr*)(orig_packet + ip_hdr_len);
-    uint32_t tcp_hdr_len = orig_tcp->doff * 4;
     uint32_t orig_seq = ntohl(orig_tcp->seq);
-    
-    // Calculate new packet size
-    uint32_t new_len = ip_hdr_len + tcp_hdr_len + tcp_data_len;
+    uint32_t new_len = l4_offset + tcp_hdr_len + tcp_data_len;
+    if (new_len > 65535) return NULL;
+
     uint8_t* new_packet = (uint8_t*)malloc(new_len);
-    if (new_packet == NULL) {
-        LOGE("[FRAGMENT] ERROR: malloc failed for %u bytes", new_len);
-        return NULL;
+    if (new_packet == NULL) return NULL;
+
+    memcpy(new_packet, orig_pkt->payload, l4_offset + tcp_hdr_len);
+    if (tcp_data_len > 0 && tcp_data != NULL) {
+        memcpy(new_packet + l4_offset + tcp_hdr_len, tcp_data, tcp_data_len);
     }
-    
-    // Copy IP header
-    memcpy(new_packet, orig_packet, ip_hdr_len);
-    
-    // Copy TCP header
-    memcpy(new_packet + ip_hdr_len, orig_packet + ip_hdr_len, tcp_hdr_len);
-    
-    // Copy TCP payload
-    if (tcp_data_len > 0) {
-        memcpy(new_packet + ip_hdr_len + tcp_hdr_len, tcp_data, tcp_data_len);
-    }
-    
-    // Update IP header
-    struct iphdr* new_ip = (struct iphdr*)new_packet;
-    new_ip->tot_len = htons(new_len);
-    new_ip->id = htons(ntohs(orig_ip->id) + (seq_offset > 0 ? 1 : 0));  // Different ID for each fragment
-    new_ip->check = 0;
-    uint16_t ip_checksum = calculate_ip_checksum(new_ip);
-    new_ip->check = ip_checksum;
-    
-    // Update TCP header - adjust sequence number
-    struct tcphdr* new_tcp = (struct tcphdr*)(new_packet + ip_hdr_len);
+
+    struct tcphdr* new_tcp = (struct tcphdr*)(new_packet + l4_offset);
     new_tcp->seq = htonl(orig_seq + seq_offset);
+    if (!is_last_frag) {
+        new_tcp->fin = 0;
+    }
     new_tcp->check = 0;
-    uint16_t tcp_checksum = calculate_tcp_checksum(new_ip, new_tcp,
-                                            new_packet + ip_hdr_len + tcp_hdr_len,
-                                            tcp_data_len);
-    new_tcp->check = tcp_checksum;
-    
-    LOGI("[FRAGMENT] Created: data_len=%u, seq=%u->%u (offset=%u), total_len=%u, ip_csum=0x%04X, tcp_csum=0x%04X",
-         tcp_data_len, orig_seq, orig_seq + seq_offset, seq_offset, new_len, ip_checksum, tcp_checksum);
-    
+
+    if (orig_pkt->ip_version == 4) {
+        struct iphdr* new_ip = (struct iphdr*)new_packet;
+        new_ip->tot_len = htons((uint16_t)new_len);
+        new_ip->id = htons((uint16_t)(ntohs(new_ip->id) + frag_index));
+        new_ip->check = 0;
+        new_ip->check = calculate_ip_checksum(new_ip);
+        new_tcp->check = calculate_tcp_checksum_v4(
+            new_ip, new_tcp, new_packet + l4_offset + tcp_hdr_len, tcp_data_len
+        );
+    } else {
+        uint16_t ip6_payload_len = (uint16_t)((l4_offset - 40) + tcp_hdr_len + tcp_data_len);
+        uint16_t pl_be = htons(ip6_payload_len);
+        memcpy(new_packet + 4, &pl_be, 2);
+        new_tcp->check = calculate_tcp_checksum_v6(
+            orig_pkt->src_ip6, orig_pkt->dst_ip6,
+            new_tcp, new_packet + l4_offset + tcp_hdr_len, tcp_data_len
+        );
+    }
+
     *out_len = new_len;
     return new_packet;
 }
 
-/**
- * Apply gecit-style fake ClientHello injection.
- *
- * The fake packet reuses the original connection tuple and TCP seq/ack, but
- * replaces the payload with a deterministic TLS ClientHello whose SNI is
- * www.google.com. A low TTL lets the fake reach the ISP DPI while avoiding the
- * origin server; the original ClientHello is accepted afterwards unchanged.
- */
-static int apply_gecit_fake_client_hello(uint8_t* payload, uint32_t len, uint32_t dst_ip) {
-    if (payload == NULL || len < 40) {
-        LOGE("[GECIT-FAKE] ERROR: Invalid payload");
-        return -1;
+static int send_packet_for_meta(const NfqueuePacket* pkt, const uint8_t* raw, uint32_t raw_len) {
+    if (pkt->ip_version == 4) {
+        return dpi_send_raw_packet_v4(raw, raw_len, pkt->dst_ip, pkt->mark, pkt->outdev);
     }
-
-    struct iphdr* ip = (struct iphdr*)payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    if (len < ip_hdr_len + sizeof(struct tcphdr)) {
-        LOGE("[GECIT-FAKE] ERROR: Packet too short for TCP header");
-        return -1;
+    if (pkt->ip_version == 6) {
+        return dpi_send_raw_packet_v6(raw, raw_len, pkt->dst_ip6, pkt->mark, pkt->outdev);
     }
-
-    struct tcphdr* tcp = (struct tcphdr*)(payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    uint32_t tcp_data_len = len - ip_hdr_len - tcp_hdr_len;
-    uint8_t* tcp_data = payload + ip_hdr_len + tcp_hdr_len;
-
-    if (!dpi_is_tls_client_hello(tcp_data, tcp_data_len)) {
-        LOGD("[GECIT-FAKE] SKIP: not a TLS ClientHello");
-        return -1;
-    }
-
-    uint32_t fake_len = 0;
-    uint8_t* fake_packet = create_tcp_fragment(
-        payload,
-        len,
-        (uint8_t*)GECIT_FAKE_CLIENT_HELLO,
-        sizeof(GECIT_FAKE_CLIENT_HELLO),
-        0,
-        &fake_len
-    );
-    if (fake_packet == NULL) {
-        LOGE("[GECIT-FAKE] ERROR: Could not create fake ClientHello packet");
-        return -1;
-    }
-
-    struct iphdr* fake_ip = (struct iphdr*)fake_packet;
-    uint8_t ttl = g_bypass.settings.fake_ttl;
-    if (ttl == 0) ttl = 8;
-    fake_ip->ttl = ttl;
-    fake_ip->check = 0;
-    fake_ip->check = calculate_ip_checksum(fake_ip);
-
-    struct tcphdr* fake_tcp = (struct tcphdr*)(fake_packet + (fake_ip->ihl * 4));
-    uint32_t fake_tcp_hdr_len = fake_tcp->doff * 4;
-    fake_tcp->check = 0;
-    fake_tcp->check = calculate_tcp_checksum(
-        fake_ip,
-        fake_tcp,
-        fake_packet + (fake_ip->ihl * 4) + fake_tcp_hdr_len,
-        sizeof(GECIT_FAKE_CLIENT_HELLO)
-    );
-
-    LOGI("[GECIT-FAKE] Sending low-TTL fake ClientHello: sni=%s ttl=%u seq=%u len=%u",
-         GECIT_FAKE_SNI, ttl, ntohl(fake_tcp->seq), fake_len);
-
-    int result = dpi_send_raw_packet(fake_packet, fake_len, dst_ip);
-    free(fake_packet);
-    return result;
+    return -1;
 }
 
-/**
- * Apply SPLIT bypass with raw socket injection
- * Sends first fragment, delays, then sends second fragment
- * @param payload Original IP packet
- * @param len Packet length
- * @param dst_ip Destination IP (network byte order)
- * @param reverse If true, send second fragment first
- * @return 0 on success, -1 on error
- */
-static int apply_split_with_injection(uint8_t* payload, uint32_t len, uint32_t dst_ip, bool reverse) {
-    LOGI("[SPLIT] === Starting SPLIT injection ===");
-    
-    if (payload == NULL || len < 40) {
-        LOGE("[SPLIT] ERROR: Invalid payload");
-        return -1;
-    }
-    
-    struct iphdr* ip = (struct iphdr*)payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    struct tcphdr* tcp = (struct tcphdr*)(payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    uint8_t* tcp_data = payload + ip_hdr_len + tcp_hdr_len;
-    uint32_t tcp_data_len = len - ip_hdr_len - tcp_hdr_len;
-    
-    LOGI("[SPLIT] Original: total=%u, ip_hdr=%u, tcp_hdr=%u, data=%u, seq=%u",
-         len, ip_hdr_len, tcp_hdr_len, tcp_data_len, ntohl(tcp->seq));
-    
-    if (tcp_data_len < 2) {
-        LOGD("[SPLIT] SKIP: TCP data too short (%u bytes)", tcp_data_len);
-        return -1;
-    }
-    
-    // Calculate split position. For HTTPS ClientHello, prefer splitting inside
-    // the SNI hostname instead of blindly using first_packet_size. A configured
-    // value like 2 cuts the TLS record header (16 03 | ...), which is fragile
-    // and can surface as SSL_VERSION_MISMATCH / BAD_RECORD_MAC. Splitting
-    // inside the hostname keeps TLS record/handshake framing intact while still
-    // hiding the full SNI from simple DPI parsers.
-    uint16_t split_pos = g_bypass.settings.first_packet_size;
-    if (tcp_data_len >= 6 && dpi_is_tls_client_hello(tcp_data, tcp_data_len)) {
-        char sni_hostname[MAX_HOSTNAME_LEN] = {0};
-        int sni_hostname_len = dpi_extract_sni(tcp_data, tcp_data_len, sni_hostname, sizeof(sni_hostname));
+static int apply_split_with_injection(const NfqueuePacket* pkt, bool is_tls,
+                                      const DpiBypassSettings* cfg, bool reverse) {
+    const struct tcphdr* tcp = (const struct tcphdr*)(pkt->payload + pkt->l4_offset);
+    uint32_t tcp_hdr_len = (uint32_t)tcp->doff * 4;
+    const uint8_t* orig_data = pkt->payload + pkt->l4_offset + tcp_hdr_len;
+    uint32_t tcp_data_len = pkt->payload_len - pkt->l4_offset - tcp_hdr_len;
+    if (tcp_data_len < 2) return -1;
 
-        // Use the already-proven SNI extraction path, then locate the exact
-        // hostname bytes in the ClientHello. This avoids duplicating TLS
-        // extension parsing and keeps the split away from TLS record,
-        // handshake, and extension length fields.
-        if (sni_hostname_len > 1) {
-            uint8_t* hostname_ptr = memmem(tcp_data, tcp_data_len, sni_hostname, (size_t)sni_hostname_len);
-            if (hostname_ptr != NULL) {
-                uint32_t hostname_offset = (uint32_t)(hostname_ptr - tcp_data);
-                uint32_t preferred = hostname_offset + ((uint32_t)sni_hostname_len / 2);
-                if (preferred > 0 && preferred < tcp_data_len) {
-                    split_pos = (uint16_t)preferred;
-                    LOGI("[SPLIT] HTTPS SNI-safe split: hostname=%s, hostname_offset=%u, hostname_len=%d, split_pos=%u",
-                         sni_hostname, hostname_offset, sni_hostname_len, split_pos);
-                }
-            } else {
-                LOGD("[SPLIT] HTTPS SNI hostname bytes not found; using configured split size=%u", split_pos);
-            }
-        } else {
-            LOGD("[SPLIT] HTTPS SNI unavailable; using configured split size=%u", split_pos);
-        }
+    uint8_t* working_data = (uint8_t*)malloc(tcp_data_len);
+    if (working_data == NULL) return -1;
+    memcpy(working_data, orig_data, tcp_data_len);
+
+    if (!is_tls && cfg->mix_host_case) {
+        mix_http_host_header(working_data, tcp_data_len);
     }
-    if (split_pos >= tcp_data_len) {
-        split_pos = tcp_data_len > 1 ? (tcp_data_len / 2) : 1;
+
+    uint32_t region_start = 0, region_len = 0;
+    uint32_t split_pos = cfg->first_packet_size;
+    if (compute_desync_region(working_data, tcp_data_len, is_tls, &region_start, &region_len)) {
+        split_pos = region_start + (region_len / 2);
     }
+    if (split_pos >= tcp_data_len) split_pos = tcp_data_len / 2;
     if (split_pos < 1) split_pos = 1;
-    
-    LOGI("[SPLIT] Split position: %u bytes (frag1=%u, frag2=%u), delay=%ums, reverse=%d", 
-         split_pos, split_pos, tcp_data_len - split_pos, 
-         g_bypass.settings.split_delay_ms, reverse);
-    
-    // Create first fragment (bytes 0 to split_pos-1)
-    LOGI("[SPLIT] Creating fragment 1 (bytes 0-%u)...", split_pos - 1);
-    uint32_t frag1_len = 0;
-    uint8_t* frag1 = create_tcp_fragment(payload, len, tcp_data, split_pos, 0, &frag1_len);
-    if (frag1 == NULL) {
-        LOGE("[SPLIT] ERROR: Failed to create fragment 1");
-        return -1;
-    }
-    
-    // Create second fragment (bytes split_pos to end)
-    LOGI("[SPLIT] Creating fragment 2 (bytes %u-%u)...", split_pos, tcp_data_len - 1);
-    uint32_t frag2_len = 0;
-    uint8_t* frag2 = create_tcp_fragment(payload, len, 
-                                         tcp_data + split_pos, 
-                                         tcp_data_len - split_pos, 
-                                         split_pos, &frag2_len);
-    if (frag2 == NULL) {
-        LOGE("[SPLIT] ERROR: Failed to create fragment 2");
+
+    uint32_t frag1_len = 0, frag2_len = 0;
+    uint8_t* frag1 = create_tcp_fragment(pkt, working_data, split_pos, 0, 0, false, &frag1_len);
+    uint8_t* frag2 = create_tcp_fragment(pkt, working_data + split_pos, tcp_data_len - split_pos,
+                                         split_pos, 1, true, &frag2_len);
+    free(working_data);
+
+    if (frag1 == NULL || frag2 == NULL) {
         free(frag1);
+        free(frag2);
         return -1;
     }
-    
-    // Apply host case mixing if enabled (to second fragment which has more data)
-    if (g_bypass.settings.mix_host_case) {
-        struct iphdr* f2_ip = (struct iphdr*)frag2;
-        uint32_t f2_ip_len = f2_ip->ihl * 4;
-        struct tcphdr* f2_tcp = (struct tcphdr*)(frag2 + f2_ip_len);
-        uint32_t f2_tcp_len = f2_tcp->doff * 4;
-        mix_hostname_case(frag2 + f2_ip_len + f2_tcp_len, frag2_len - f2_ip_len - f2_tcp_len);
-        // Recalculate TCP checksum after mixing
-        f2_tcp->check = 0;
-        f2_tcp->check = calculate_tcp_checksum(f2_ip, f2_tcp,
-                                               frag2 + f2_ip_len + f2_tcp_len,
-                                               frag2_len - f2_ip_len - f2_tcp_len);
-        LOGD("[SPLIT] Applied host case mixing to fragment 2");
-    }
-    
+
     int result = 0;
-    int send1_result, send2_result;
-    
     if (reverse) {
-        // Send second fragment first (reverse order)
-        LOGI("[SPLIT] Sending fragment 2 first (reverse order)...");
-        send2_result = dpi_send_raw_packet(frag2, frag2_len, dst_ip);
-        if (send2_result < 0) {
-            LOGE("[SPLIT] ERROR: Failed to send fragment 2");
+        if (send_packet_for_meta(pkt, frag2, frag2_len) < 0) {
             result = -1;
         } else {
-            LOGI("[SPLIT] Fragment 2 sent OK (%u bytes)", frag2_len);
-        }
-        
-        if (result == 0) {
-            LOGD("[SPLIT] Delaying %u ms...", g_bypass.settings.split_delay_ms);
-            delay_ms(g_bypass.settings.split_delay_ms);
-            
-            LOGI("[SPLIT] Sending fragment 1...");
-            send1_result = dpi_send_raw_packet(frag1, frag1_len, dst_ip);
-            if (send1_result < 0) {
-                LOGE("[SPLIT] ERROR: Failed to send fragment 1");
+            micro_delay_for_raw(cfg->split_delay_ms);
+            if (send_packet_for_meta(pkt, frag1, frag1_len) < 0) {
                 result = -1;
-            } else {
-                LOGI("[SPLIT] Fragment 1 sent OK (%u bytes)", frag1_len);
             }
         }
     } else {
-        // Send first fragment first (normal order)
-        LOGI("[SPLIT] Sending fragment 1 first...");
-        send1_result = dpi_send_raw_packet(frag1, frag1_len, dst_ip);
-        if (send1_result < 0) {
-            LOGE("[SPLIT] ERROR: Failed to send fragment 1");
+        if (send_packet_for_meta(pkt, frag1, frag1_len) < 0) {
             result = -1;
         } else {
-            LOGI("[SPLIT] Fragment 1 sent OK (%u bytes)", frag1_len);
-        }
-        
-        if (result == 0) {
-            LOGD("[SPLIT] Delaying %u ms...", g_bypass.settings.split_delay_ms);
-            delay_ms(g_bypass.settings.split_delay_ms);
-            
-            LOGI("[SPLIT] Sending fragment 2...");
-            send2_result = dpi_send_raw_packet(frag2, frag2_len, dst_ip);
-            if (send2_result < 0) {
-                LOGE("[SPLIT] ERROR: Failed to send fragment 2");
+            micro_delay_for_raw(cfg->split_delay_ms);
+            if (send_packet_for_meta(pkt, frag2, frag2_len) < 0) {
                 result = -1;
-            } else {
-                LOGI("[SPLIT] Fragment 2 sent OK (%u bytes)", frag2_len);
             }
         }
     }
-    
+
     free(frag1);
     free(frag2);
-    
-    if (result == 0) {
-        LOGI("[SPLIT] === SPLIT injection SUCCESSFUL ===");
-    } else {
-        LOGE("[SPLIT] === SPLIT injection FAILED ===");
-    }
-    
     return result;
 }
 
-/**
- * Apply DISORDER bypass with raw socket injection
- * Sends multiple small fragments
- * @param payload Original IP packet
- * @param len Packet length
- * @param dst_ip Destination IP (network byte order)
- * @param reverse If true, send fragments in reverse order
- * @return 0 on success, -1 on error
- */
-static int apply_disorder_with_injection(uint8_t* payload, uint32_t len, uint32_t dst_ip, bool reverse) {
-    LOGI("[DISORDER] === Starting DISORDER injection ===");
-    
-    if (payload == NULL || len < 40) {
-        LOGE("[DISORDER] ERROR: Invalid payload");
-        return -1;
+static int apply_disorder_with_injection(const NfqueuePacket* pkt, bool is_tls,
+                                         const DpiBypassSettings* cfg, bool reverse) {
+    const struct tcphdr* tcp = (const struct tcphdr*)(pkt->payload + pkt->l4_offset);
+    uint32_t tcp_hdr_len = (uint32_t)tcp->doff * 4;
+    const uint8_t* orig_data = pkt->payload + pkt->l4_offset + tcp_hdr_len;
+    uint32_t tcp_data_len = pkt->payload_len - pkt->l4_offset - tcp_hdr_len;
+    if (tcp_data_len < 2) return -1;
+
+    uint8_t* working_data = (uint8_t*)malloc(tcp_data_len);
+    if (working_data == NULL) return -1;
+    memcpy(working_data, orig_data, tcp_data_len);
+
+    if (!is_tls && cfg->mix_host_case) {
+        mix_http_host_header(working_data, tcp_data_len);
     }
-    
-    struct iphdr* ip = (struct iphdr*)payload;
-    uint32_t ip_hdr_len = ip->ihl * 4;
-    struct tcphdr* tcp = (struct tcphdr*)(payload + ip_hdr_len);
-    uint32_t tcp_hdr_len = tcp->doff * 4;
-    
-    uint8_t* tcp_data = payload + ip_hdr_len + tcp_hdr_len;
-    uint32_t tcp_data_len = len - ip_hdr_len - tcp_hdr_len;
-    
-    LOGI("[DISORDER] Original: total=%u, ip_hdr=%u, tcp_hdr=%u, data=%u, seq=%u",
-         len, ip_hdr_len, tcp_hdr_len, tcp_data_len, ntohl(tcp->seq));
-    
-    if (tcp_data_len < 2) {
-        LOGD("[DISORDER] SKIP: TCP data too short (%u bytes)", tcp_data_len);
-        return -1;
-    }
-    
-    // Calculate number of fragments and chunk size
-    uint8_t count = g_bypass.settings.split_count;
+
+    uint32_t count = cfg->split_count;
     if (count < 2) count = 2;
-    if (count > 10) count = 10;  // Limit to prevent too many fragments
-    
-    uint32_t chunk_size = tcp_data_len / count;
-    if (chunk_size < 1) chunk_size = 1;
-    
-    LOGI("[DISORDER] Plan: %u fragments, chunk_size=%u, delay=%ums, reverse=%d", 
-         count, chunk_size, g_bypass.settings.split_delay_ms, reverse);
-    
-    // Create all fragments
-    uint8_t* fragments[10] = {0};
-    uint32_t frag_lens[10] = {0};
-    uint32_t offset = 0;
-    int actual_count = 0;
-    
-    for (int i = 0; i < count && offset < tcp_data_len; i++) {
-        uint32_t this_chunk = chunk_size;
-        if (i == count - 1 || offset + chunk_size >= tcp_data_len) {
-            this_chunk = tcp_data_len - offset;  // Last chunk gets remainder
-        }
-        
-        LOGI("[DISORDER] Creating fragment %d (bytes %u-%u, size=%u)...", 
-             i, offset, offset + this_chunk - 1, this_chunk);
-        
-        fragments[i] = create_tcp_fragment(payload, len,
-                                           tcp_data + offset, this_chunk,
-                                           offset, &frag_lens[i]);
-        if (fragments[i] == NULL) {
-            LOGE("[DISORDER] ERROR: Failed to create fragment %d", i);
-            // Cleanup
-            for (int j = 0; j < i; j++) {
-                free(fragments[j]);
-            }
-            return -1;
-        }
-        
-        offset += this_chunk;
-        actual_count++;
-    }
-    
-    LOGI("[DISORDER] Created %d fragments", actual_count);
-    
-    // Apply host case mixing to first fragment (contains Host header start)
-    if (g_bypass.settings.mix_host_case && actual_count > 0) {
-        struct iphdr* f_ip = (struct iphdr*)fragments[0];
-        uint32_t f_ip_len = f_ip->ihl * 4;
-        struct tcphdr* f_tcp = (struct tcphdr*)(fragments[0] + f_ip_len);
-        uint32_t f_tcp_len = f_tcp->doff * 4;
-        mix_hostname_case(fragments[0] + f_ip_len + f_tcp_len, 
-                         frag_lens[0] - f_ip_len - f_tcp_len);
-        f_tcp->check = 0;
-        f_tcp->check = calculate_tcp_checksum(f_ip, f_tcp,
-                                              fragments[0] + f_ip_len + f_tcp_len,
-                                              frag_lens[0] - f_ip_len - f_tcp_len);
-        LOGD("[DISORDER] Applied host case mixing to fragment 0");
-    }
-    
-    // Send fragments
-    int result = 0;
-    int sent_count = 0;
-    
-    if (reverse) {
-        // Send in reverse order
-        LOGI("[DISORDER] Sending %d fragments in REVERSE order...", actual_count);
-        for (int i = actual_count - 1; i >= 0 && result == 0; i--) {
-            LOGI("[DISORDER] Sending fragment %d (%u bytes)...", i, frag_lens[i]);
-            if (dpi_send_raw_packet(fragments[i], frag_lens[i], dst_ip) < 0) {
-                LOGE("[DISORDER] ERROR: Failed to send fragment %d", i);
-                result = -1;
-            } else {
-                sent_count++;
-                LOGI("[DISORDER] Fragment %d sent OK", i);
-            }
-            if (i > 0 && result == 0) {
-                delay_ms(g_bypass.settings.split_delay_ms);
+    if (count > 10) count = 10;
+
+    uint32_t bounds[12];
+    int bound_count = 0;
+    bounds[bound_count++] = 0;
+
+    uint32_t region_start = 0, region_len = 0;
+    if (compute_desync_region(working_data, tcp_data_len, is_tls, &region_start, &region_len) && region_len >= 2) {
+        uint32_t pieces = count < region_len ? count : region_len;
+        for (uint32_t i = 1; i < pieces; i++) {
+            uint32_t cut = region_start + ((region_len * i) / pieces);
+            if (cut > bounds[bound_count - 1] && cut < tcp_data_len) {
+                bounds[bound_count++] = cut;
             }
         }
     } else {
-        // Send in normal order
-        LOGI("[DISORDER] Sending %d fragments in NORMAL order...", actual_count);
-        for (int i = 0; i < actual_count && result == 0; i++) {
-            LOGI("[DISORDER] Sending fragment %d (%u bytes)...", i, frag_lens[i]);
-            if (dpi_send_raw_packet(fragments[i], frag_lens[i], dst_ip) < 0) {
-                LOGE("[DISORDER] ERROR: Failed to send fragment %d", i);
-                result = -1;
-            } else {
-                sent_count++;
-                LOGI("[DISORDER] Fragment %d sent OK", i);
-            }
-            if (i < actual_count - 1 && result == 0) {
-                delay_ms(g_bypass.settings.split_delay_ms);
+        uint32_t pieces = count < tcp_data_len ? count : tcp_data_len;
+        for (uint32_t i = 1; i < pieces; i++) {
+            uint32_t cut = (tcp_data_len * i) / pieces;
+            if (cut > bounds[bound_count - 1] && cut < tcp_data_len) {
+                bounds[bound_count++] = cut;
             }
         }
     }
-    
-    // Cleanup
+    bounds[bound_count++] = tcp_data_len;
+
+    int actual_count = bound_count - 1;
+    uint8_t* fragments[10] = {0};
+    uint32_t frag_lens[10] = {0};
+
+    for (int i = 0; i < actual_count; i++) {
+        uint32_t start = bounds[i];
+        uint32_t end = bounds[i + 1];
+        fragments[i] = create_tcp_fragment(
+            pkt,
+            working_data + start,
+            end - start,
+            start,
+            (uint16_t)i,
+            i == actual_count - 1,
+            &frag_lens[i]
+        );
+        if (fragments[i] == NULL) {
+            for (int j = 0; j < i; j++) free(fragments[j]);
+            free(working_data);
+            return -1;
+        }
+    }
+    free(working_data);
+
+    int result = 0;
+    if (reverse) {
+        for (int i = actual_count - 1; i >= 0 && result == 0; i--) {
+            if (send_packet_for_meta(pkt, fragments[i], frag_lens[i]) < 0) {
+                result = -1;
+            } else if (i > 0) {
+                micro_delay_for_raw(cfg->split_delay_ms);
+            }
+        }
+    } else {
+        for (int i = 0; i < actual_count && result == 0; i++) {
+            if (send_packet_for_meta(pkt, fragments[i], frag_lens[i]) < 0) {
+                result = -1;
+            } else if (i < actual_count - 1) {
+                micro_delay_for_raw(cfg->split_delay_ms);
+            }
+        }
+    }
+
     for (int i = 0; i < actual_count; i++) {
         free(fragments[i]);
     }
-    
-    if (result == 0) {
-        LOGI("[DISORDER] === DISORDER injection SUCCESSFUL: sent %d/%d fragments ===", 
-             sent_count, actual_count);
-    } else {
-        LOGE("[DISORDER] === DISORDER injection FAILED: sent %d/%d fragments ===",
-             sent_count, actual_count);
-    }
-    
     return result;
 }
 
-/**
- * Mix case of hostname in HTTP Host header
- */
-static void mix_hostname_case(uint8_t* data, uint32_t len) {
-    // Find Host header
-    uint8_t* host = memmem(data, len, "Host:", 5);
-    if (host == NULL) {
-        host = memmem(data, len, "host:", 5);
-    }
-    if (host == NULL) return;
-    
-    host += 5;
-    while (*host == ' ' && (host - data) < len) host++;
-    
-    // Mix case: Host -> hoSt
-    int i = 0;
-    while ((host - data + i) < len && host[i] != '\r' && host[i] != '\n') {
-        if (i % 2 == 0 && host[i] >= 'a' && host[i] <= 'z') {
-            host[i] = host[i] - 32;  // To uppercase
-        } else if (i % 2 == 1 && host[i] >= 'A' && host[i] <= 'Z') {
-            host[i] = host[i] + 32;  // To lowercase
-        }
-        i++;
+static void fill_fake_random(uint8_t out[32], uint32_t seed) {
+    uint32_t state = seed ? seed : 0x9E3779B9U;
+    for (int i = 0; i < 32; i++) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        out[i] = (uint8_t)(state & 0xFF);
     }
 }
 
 /**
- * Check if TLS ClientHello
+ * Injects a fake TLS ClientHello (either BADSEQ out-of-window or low TTL/HopLimit)
+ * with randomized TLS Random, then immediately splits the real ClientHello inside SNI.
  */
+static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_tls,
+                                             const DpiBypassSettings* cfg, bool use_bad_seq,
+                                             uint64_t pkt_id) {
+    if (!is_tls) {
+        return apply_split_with_injection(pkt, false, cfg, false);
+    }
+
+    const struct tcphdr* orig_tcp = (const struct tcphdr*)(pkt->payload + pkt->l4_offset);
+    uint32_t orig_seq = ntohl(orig_tcp->seq);
+
+    uint8_t fake_hello[sizeof(GECIT_FAKE_CLIENT_HELLO)];
+    memcpy(fake_hello, GECIT_FAKE_CLIENT_HELLO, sizeof(fake_hello));
+    uint32_t seed = orig_seq ^ ((uint32_t)pkt->src_port << 16) ^ (uint32_t)pkt->dst_port ^
+                    (uint32_t)time(NULL) ^ (uint32_t)pkt_id;
+    fill_fake_random(fake_hello + 11, seed);
+
+    uint32_t seq_offset = use_bad_seq ? (uint32_t)(0U - BADSEQ_DELTA) : 0U;
+    uint32_t fake_len = 0;
+    uint8_t* fake_pkt = create_tcp_fragment(
+        pkt, fake_hello, sizeof(fake_hello), seq_offset, 0, true, &fake_len
+    );
+    if (fake_pkt == NULL) {
+        return -1;
+    }
+
+    struct tcphdr* fake_tcp = (struct tcphdr*)(fake_pkt + pkt->l4_offset);
+    uint32_t fake_tcp_hdr_len = (uint32_t)fake_tcp->doff * 4;
+    fake_tcp->syn = 0;
+    fake_tcp->fin = 0;
+    fake_tcp->rst = 0;
+    fake_tcp->psh = 1;
+
+    uint8_t ttl = cfg->fake_ttl;
+    if (ttl < 1 || ttl > 32) ttl = 4;
+
+    if (pkt->ip_version == 4) {
+        struct iphdr* fake_ip = (struct iphdr*)fake_pkt;
+        if (!use_bad_seq) {
+            fake_ip->ttl = ttl;
+        }
+        fake_ip->check = 0;
+        fake_ip->check = calculate_ip_checksum(fake_ip);
+        fake_tcp->check = 0;
+        fake_tcp->check = calculate_tcp_checksum_v4(
+            fake_ip, fake_tcp, fake_pkt + pkt->l4_offset + fake_tcp_hdr_len, sizeof(fake_hello)
+        );
+    } else {
+        if (!use_bad_seq) {
+            fake_pkt[7] = ttl; // IPv6 Hop Limit
+        }
+        fake_tcp->check = 0;
+        fake_tcp->check = calculate_tcp_checksum_v6(
+            pkt->src_ip6, pkt->dst_ip6, fake_tcp,
+            fake_pkt + pkt->l4_offset + fake_tcp_hdr_len, sizeof(fake_hello)
+        );
+    }
+
+    LOGI("[%s] Sending fake ClientHello v%u: sni=%s ttl=%u seq=%u len=%u",
+         use_bad_seq ? "FAKE-BADSEQ" : "GECIT-FAKE",
+         pkt->ip_version, GECIT_FAKE_SNI, use_bad_seq ? 64 : ttl,
+         ntohl(fake_tcp->seq), fake_len);
+
+    int fake_res = send_packet_for_meta(pkt, fake_pkt, fake_len);
+    free(fake_pkt);
+    if (fake_res < 0) {
+        LOGE("Fake ClientHello send failed; aborting fake+split");
+        return -1;
+    }
+
+    return apply_split_with_injection(pkt, true, cfg, false);
+}
+
 bool dpi_is_tls_client_hello(const uint8_t* data, uint32_t len) {
     if (data == NULL || len < 6) return false;
-    // ContentType=Handshake(0x16), HandshakeType=ClientHello(0x01)
-    return data[0] == 0x16 && data[5] == 0x01;
+    return data[0] == 0x16 && data[1] == 0x03 && data[5] == 0x01;
 }
 
-/**
- * Extract SNI from TLS ClientHello
- */
 int dpi_extract_sni(const uint8_t* data, uint32_t len, char* sni_buf, uint32_t sni_buf_len) {
-    if (data == NULL || len < 43 || sni_buf == NULL) return 0;
-    
+    if (data == NULL || len < 44 || sni_buf == NULL || sni_buf_len == 0) return 0;
+    if (!dpi_is_tls_client_hello(data, len)) return 0;
+
     uint32_t offset = 43;
-    
-    // Skip session ID
+
+    // Session ID
     if (offset >= len) return 0;
     uint8_t session_id_len = data[offset];
-    offset += 1 + session_id_len;
-    
-    // Skip cipher suites
-    if (offset + 2 > len) return 0;
-    uint16_t cipher_len = (data[offset] << 8) | data[offset + 1];
-    offset += 2 + cipher_len;
-    
-    // Skip compression methods
+    if (1U + session_id_len > len - offset) return 0;
+    offset += 1U + session_id_len;
+
+    // Cipher suites
+    if (len - offset < 2) return 0;
+    uint16_t cipher_len = (uint16_t)((data[offset] << 8) | data[offset + 1]);
+    if (2U + cipher_len > len - offset) return 0;
+    offset += 2U + cipher_len;
+
+    // Compression methods
     if (offset >= len) return 0;
     uint8_t comp_len = data[offset];
-    offset += 1 + comp_len;
-    
+    if (1U + comp_len > len - offset) return 0;
+    offset += 1U + comp_len;
+
     // Extensions length
-    if (offset + 2 > len) return 0;
-    uint16_t ext_len = (data[offset] << 8) | data[offset + 1];
+    if (len - offset < 2) return 0;
+    uint16_t ext_len = (uint16_t)((data[offset] << 8) | data[offset + 1]);
     offset += 2;
-    uint32_t ext_end = offset + ext_len;
-    
-    // Find SNI extension (type 0x0000)
-    while (offset + 4 < ext_end && offset + 4 < len) {
-        uint16_t ext_type = (data[offset] << 8) | data[offset + 1];
-        uint16_t ext_data_len = (data[offset + 2] << 8) | data[offset + 3];
-        
-        if (ext_type == 0x0000 && ext_data_len > 5) {
-            uint32_t sni_start = offset + 4;
-            if (sni_start + 5 >= len) break;
-            
-            uint8_t name_type = data[sni_start + 2];
-            uint16_t name_len = (data[sni_start + 3] << 8) | data[sni_start + 4];
-            
-            if (name_type == 0 && name_len > 0) {
-                uint32_t hostname_offset = sni_start + 5;
-                if (hostname_offset + name_len <= len && name_len < sni_buf_len) {
-                    memcpy(sni_buf, data + hostname_offset, name_len);
-                    sni_buf[name_len] = '\0';
-                    return name_len;
+    uint32_t limit = (ext_len <= len - offset) ? (offset + ext_len) : len;
+
+    while (offset + 4 <= limit) {
+        uint16_t ext_type = (uint16_t)((data[offset] << 8) | data[offset + 1]);
+        uint16_t ext_data_len = (uint16_t)((data[offset + 2] << 8) | data[offset + 3]);
+        uint32_t ext_data_start = offset + 4;
+        if (ext_data_len > limit - ext_data_start) break;
+
+        if (ext_type == 0x0000 && ext_data_len >= 5) {
+            uint16_t list_len = (uint16_t)((data[ext_data_start] << 8) | data[ext_data_start + 1]);
+            uint32_t entry_pos = ext_data_start + 2;
+            uint32_t ext_end = ext_data_start + ext_data_len;
+            uint32_t list_end = (list_len <= ext_end - entry_pos) ? (entry_pos + list_len) : ext_end;
+
+            while (entry_pos + 3 <= list_end) {
+                uint8_t name_type = data[entry_pos];
+                uint16_t name_len = (uint16_t)((data[entry_pos + 1] << 8) | data[entry_pos + 2]);
+                uint32_t host_start = entry_pos + 3;
+                if (name_len > list_end - host_start) break;
+
+                if (name_type == 0 && name_len > 0) {
+                    if (host_start + name_len <= len && name_len < sni_buf_len) {
+                        memcpy(sni_buf, data + host_start, name_len);
+                        sni_buf[name_len] = '\0';
+                        return (int)name_len;
+                    }
+                    return 0;
                 }
+                entry_pos = host_start + name_len;
             }
         }
-        
-        offset += 4 + ext_data_len;
+
+        offset = ext_data_start + ext_data_len;
     }
-    
+
     return 0;
 }
 
-/**
- * Check whitelist
- */
+static size_t normalize_domain_bounds(const char* input, const char** out_start) {
+    while (*input && isspace((unsigned char)*input)) input++;
+    size_t len = strlen(input);
+    while (len > 0 && (isspace((unsigned char)input[len - 1]) || input[len - 1] == '.')) {
+        len--;
+    }
+    *out_start = input;
+    return len;
+}
+
 bool dpi_is_whitelisted(const char* hostname) {
     if (hostname == NULL || hostname[0] == '\0') return false;
-    
+
+    const char* norm_host = NULL;
+    size_t host_len = normalize_domain_bounds(hostname, &norm_host);
+    if (host_len == 0) return false;
+
     pthread_mutex_lock(&g_bypass.lock);
-    
     for (int i = 0; i < g_bypass.whitelist_count; i++) {
-        if (strcasestr(hostname, g_bypass.whitelist[i]) != NULL) {
+        const char* norm_dom = NULL;
+        size_t dom_len = normalize_domain_bounds(g_bypass.whitelist[i], &norm_dom);
+        if (dom_len == 0 || host_len < dom_len) continue;
+
+        if (host_len == dom_len && strncasecmp(norm_host, norm_dom, dom_len) == 0) {
+            pthread_mutex_unlock(&g_bypass.lock);
+            return true;
+        }
+        if (host_len > dom_len &&
+            norm_host[host_len - dom_len - 1] == '.' &&
+            strncasecmp(norm_host + host_len - dom_len, norm_dom, dom_len) == 0) {
             pthread_mutex_unlock(&g_bypass.lock);
             return true;
         }
     }
-    
     pthread_mutex_unlock(&g_bypass.lock);
     return false;
 }
 
-/**
- * Add to whitelist
- */
+static void free_whitelist_array(char** list, int count) {
+    if (list == NULL) return;
+    for (int i = 0; i < count; i++) {
+        free(list[i]);
+    }
+    free(list);
+}
+
 void dpi_whitelist_add(const char* hostname) {
     if (hostname == NULL || hostname[0] == '\0') return;
-    
+    const char* norm = NULL;
+    size_t len = normalize_domain_bounds(hostname, &norm);
+    if (len == 0 || len >= MAX_HOSTNAME_LEN) return;
+
+    char* copy = (char*)malloc(len + 1);
+    if (copy == NULL) return;
+    memcpy(copy, norm, len);
+    copy[len] = '\0';
+
     pthread_mutex_lock(&g_bypass.lock);
-    
-    if (g_bypass.whitelist_count < MAX_WHITELIST) {
-        strncpy(g_bypass.whitelist[g_bypass.whitelist_count], hostname, MAX_HOSTNAME_LEN - 1);
-        g_bypass.whitelist[g_bypass.whitelist_count][MAX_HOSTNAME_LEN - 1] = '\0';
-        g_bypass.whitelist_count++;
+    if (g_bypass.whitelist_count >= MAX_WHITELIST_ENTRIES) {
+        pthread_mutex_unlock(&g_bypass.lock);
+        free(copy);
+        return;
     }
-    
+    if (g_bypass.whitelist_count == g_bypass.whitelist_cap) {
+        int new_cap = g_bypass.whitelist_cap > 0 ? g_bypass.whitelist_cap * 2 : 64;
+        if (new_cap > MAX_WHITELIST_ENTRIES) new_cap = MAX_WHITELIST_ENTRIES;
+        char** resized = (char**)realloc(g_bypass.whitelist, (size_t)new_cap * sizeof(char*));
+        if (resized == NULL) {
+            pthread_mutex_unlock(&g_bypass.lock);
+            free(copy);
+            return;
+        }
+        g_bypass.whitelist = resized;
+        g_bypass.whitelist_cap = new_cap;
+    }
+    g_bypass.whitelist[g_bypass.whitelist_count++] = copy;
     pthread_mutex_unlock(&g_bypass.lock);
 }
 
-/**
- * Clear whitelist
- */
+int dpi_whitelist_replace(const char* const* hostnames, int count) {
+    if (count < 0 || count > MAX_WHITELIST_ENTRIES) {
+        return -1;
+    }
+    if (count > 0 && hostnames == NULL) {
+        return -1;
+    }
+
+    char** new_list = NULL;
+    int new_count = 0;
+
+    if (count > 0) {
+        new_list = (char**)calloc((size_t)count, sizeof(char*));
+        if (new_list == NULL) {
+            return -1;
+        }
+        for (int i = 0; i < count; i++) {
+            if (hostnames[i] == NULL) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            const char* norm = NULL;
+            size_t len = normalize_domain_bounds(hostnames[i], &norm);
+            if (len == 0) continue;
+            if (len >= MAX_HOSTNAME_LEN) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            char* copy = (char*)malloc(len + 1);
+            if (copy == NULL) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            memcpy(copy, norm, len);
+            copy[len] = '\0';
+            new_list[new_count++] = copy;
+        }
+    }
+
+    pthread_mutex_lock(&g_bypass.lock);
+    char** old_list = g_bypass.whitelist;
+    int old_count = g_bypass.whitelist_count;
+    g_bypass.whitelist = new_list;
+    g_bypass.whitelist_count = new_count;
+    g_bypass.whitelist_cap = count;
+    pthread_mutex_unlock(&g_bypass.lock);
+
+    free_whitelist_array(old_list, old_count);
+    return 0;
+}
+
 void dpi_whitelist_clear(void) {
     pthread_mutex_lock(&g_bypass.lock);
+    char** old_list = g_bypass.whitelist;
+    int old_count = g_bypass.whitelist_count;
+    g_bypass.whitelist = NULL;
     g_bypass.whitelist_count = 0;
+    g_bypass.whitelist_cap = 0;
     pthread_mutex_unlock(&g_bypass.lock);
+
+    free_whitelist_array(old_list, old_count);
 }
 
-/**
- * Get statistics
- */
 DpiBypassStats dpi_bypass_get_stats(void) {
     pthread_mutex_lock(&g_bypass.lock);
     DpiBypassStats stats = g_bypass.stats;
@@ -1262,9 +1145,6 @@ DpiBypassStats dpi_bypass_get_stats(void) {
     return stats;
 }
 
-/**
- * Reset statistics
- */
 void dpi_bypass_reset_stats(void) {
     pthread_mutex_lock(&g_bypass.lock);
     memset(&g_bypass.stats, 0, sizeof(DpiBypassStats));
@@ -1272,197 +1152,210 @@ void dpi_bypass_reset_stats(void) {
 }
 
 // ============================================================================
-// Checksum calculations
+// Endian-safe and alignment-safe checksum calculations
 // ============================================================================
 
-/**
- * Calculate IP header checksum
- */
-static uint16_t calculate_ip_checksum(struct iphdr* ip) {
-    uint32_t sum = 0;
-    uint16_t* ptr = (uint16_t*)ip;
-    int len = ip->ihl * 4;
-    
-    while (len > 1) {
-        sum += *ptr++;
-        len -= 2;
+static uint32_t sum_bytes_native16(uint32_t sum, const uint8_t* data, uint32_t len) {
+    uint32_t i = 0;
+    while (i + 1 < len) {
+        uint16_t word = 0;
+        memcpy(&word, data + i, 2);
+        sum += word;
+        i += 2;
     }
-    
-    if (len == 1) {
-        sum += *(uint8_t*)ptr;
+    if (i < len) {
+        sum += (uint32_t)data[i];
     }
-    
-    while (sum >> 16) {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    
-    return ~sum;
+    return sum;
 }
 
-/**
- * Calculate TCP checksum
- */
-static uint16_t calculate_tcp_checksum(struct iphdr* ip, struct tcphdr* tcp,
-                                       uint8_t* payload, uint32_t payload_len) {
+static uint16_t fold_checksum(uint32_t sum) {
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFU) + (sum >> 16);
+    }
+    return (uint16_t)(~sum);
+}
+
+static uint16_t calculate_ip_checksum(const struct iphdr* ip) {
+    uint32_t sum = sum_bytes_native16(0, (const uint8_t*)ip, (uint32_t)(ip->ihl * 4));
+    return fold_checksum(sum);
+}
+
+static uint16_t calculate_tcp_checksum_v4(const struct iphdr* ip, const struct tcphdr* tcp,
+                                          const uint8_t* payload, uint32_t payload_len) {
+    uint32_t tcp_len = (uint32_t)(tcp->doff * 4) + payload_len;
     uint32_t sum = 0;
-    uint32_t tcp_len = tcp->doff * 4 + payload_len;
-    
-    // Pseudo header
-    sum += (ip->saddr >> 16) & 0xFFFF;
-    sum += ip->saddr & 0xFFFF;
-    sum += (ip->daddr >> 16) & 0xFFFF;
-    sum += ip->daddr & 0xFFFF;
+
+    sum = sum_bytes_native16(sum, (const uint8_t*)&ip->saddr, 4);
+    sum = sum_bytes_native16(sum, (const uint8_t*)&ip->daddr, 4);
     sum += htons(IPPROTO_TCP);
-    sum += htons(tcp_len);
-    
-    // TCP header
-    uint16_t* ptr = (uint16_t*)tcp;
-    int len = tcp->doff * 4;
-    while (len > 1) {
-        sum += *ptr++;
-        len -= 2;
+    sum += htons((uint16_t)tcp_len);
+
+    sum = sum_bytes_native16(sum, (const uint8_t*)tcp, (uint32_t)(tcp->doff * 4));
+    if (payload != NULL && payload_len > 0) {
+        sum = sum_bytes_native16(sum, payload, payload_len);
     }
-    
-    // Payload
-    ptr = (uint16_t*)payload;
-    len = payload_len;
-    while (len > 1) {
-        sum += *ptr++;
-        len -= 2;
+    return fold_checksum(sum);
+}
+
+static uint16_t calculate_tcp_checksum_v6(const uint8_t src_ip6[16], const uint8_t dst_ip6[16],
+                                          const struct tcphdr* tcp,
+                                          const uint8_t* payload, uint32_t payload_len) {
+    uint32_t tcp_len = (uint32_t)(tcp->doff * 4) + payload_len;
+    uint32_t tcp_len_be = htonl(tcp_len);
+    uint32_t proto_be = htonl(IPPROTO_TCP);
+    uint32_t sum = 0;
+
+    sum = sum_bytes_native16(sum, src_ip6, 16);
+    sum = sum_bytes_native16(sum, dst_ip6, 16);
+    sum = sum_bytes_native16(sum, (const uint8_t*)&tcp_len_be, 4);
+    sum = sum_bytes_native16(sum, (const uint8_t*)&proto_be, 4);
+
+    sum = sum_bytes_native16(sum, (const uint8_t*)tcp, (uint32_t)(tcp->doff * 4));
+    if (payload != NULL && payload_len > 0) {
+        sum = sum_bytes_native16(sum, payload, payload_len);
     }
-    
-    if (len == 1) {
-        sum += *(uint8_t*)ptr;
-    }
-    
-    while (sum >> 16) {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-    
-    return ~sum;
+    return fold_checksum(sum);
 }
 
 // ============================================================================
-// Raw Socket Functions
+// Dual-stack raw sockets with Android fwmark & outgoing device preservation
 // ============================================================================
 
-/**
- * Initialize raw socket for packet injection
- */
 int dpi_raw_socket_init(void) {
     pthread_mutex_lock(&g_bypass.lock);
-    
-    LOGI("=== RAW SOCKET INIT ===");
-    
+
     if (g_bypass.raw_socket_initialized) {
-        LOGI("Raw socket already initialized");
         pthread_mutex_unlock(&g_bypass.lock);
-        return 0;  // Already initialized
+        return 0;
     }
-    
-    // Create raw socket with IP_HDRINCL (we provide IP header)
-    LOGI("Creating raw socket (SOCK_RAW, IPPROTO_RAW)...");
+
     g_bypass.raw_socket = socket(AF_INET, SOCK_RAW, IPPROTO_RAW);
     if (g_bypass.raw_socket < 0) {
-        LOGE("!!! FAILED to create raw socket: %s (errno=%d)", strerror(errno), errno);
+        LOGE("Failed to create IPv4 raw socket: %s (errno=%d)", strerror(errno), errno);
         pthread_mutex_unlock(&g_bypass.lock);
         return -1;
     }
-    LOGI("Raw socket created: fd=%d", g_bypass.raw_socket);
-    
-    // Set IP_HDRINCL option (we include IP header in packet)
+
     int one = 1;
     if (setsockopt(g_bypass.raw_socket, IPPROTO_IP, IP_HDRINCL, &one, sizeof(one)) < 0) {
-        LOGE("!!! FAILED to set IP_HDRINCL: %s", strerror(errno));
+        LOGE("Failed to set IP_HDRINCL: %s", strerror(errno));
         close(g_bypass.raw_socket);
         g_bypass.raw_socket = -1;
         pthread_mutex_unlock(&g_bypass.lock);
         return -1;
     }
-    LOGI("IP_HDRINCL set OK");
-    
-    // Do not set SO_MARK for the raw socket on Android. fwmark participates
-    // in Android network selection; arbitrary marks can route to no network
-    // and make sendto() fail with ENETUNREACH. The daemon's iptables owner
-    // rule excludes UID 0 packets from NFQUEUE instead.
-    LOGI("SO_MARK disabled; using root-owner iptables bypass for raw packets");
-    
+
+    // Best-effort IPv6 raw socket
+    g_bypass.raw_socket6 = socket(AF_INET6, SOCK_RAW, IPPROTO_RAW);
+    if (g_bypass.raw_socket6 >= 0) {
+#ifdef IPV6_HDRINCL
+        if (setsockopt(g_bypass.raw_socket6, IPPROTO_IPV6, IPV6_HDRINCL, &one, sizeof(one)) < 0) {
+            LOGD("IPV6_HDRINCL failed: %s", strerror(errno));
+        }
+#endif
+    } else {
+        LOGD("IPv6 raw socket unavailable: %s", strerror(errno));
+    }
+
     g_bypass.raw_socket_initialized = true;
-    LOGI("=== RAW SOCKET READY: fd=%d ===", g_bypass.raw_socket);
-    
+    LOGI("Raw sockets ready: fd4=%d fd6=%d", g_bypass.raw_socket, g_bypass.raw_socket6);
+
     pthread_mutex_unlock(&g_bypass.lock);
     return 0;
 }
 
-/**
- * Close raw socket
- */
 void dpi_raw_socket_cleanup(void) {
     pthread_mutex_lock(&g_bypass.lock);
-    
     if (g_bypass.raw_socket >= 0) {
         close(g_bypass.raw_socket);
         g_bypass.raw_socket = -1;
     }
+    if (g_bypass.raw_socket6 >= 0) {
+        close(g_bypass.raw_socket6);
+        g_bypass.raw_socket6 = -1;
+    }
     g_bypass.raw_socket_initialized = false;
-    
-    LOGI("Raw socket cleaned up");
     pthread_mutex_unlock(&g_bypass.lock);
 }
 
-/**
- * Send raw packet
- */
-int dpi_send_raw_packet(const uint8_t* packet, uint32_t len, uint32_t dst_ip) {
-    if (!g_bypass.raw_socket_initialized || g_bypass.raw_socket < 0) {
-        LOGE("!!! Raw socket not initialized, cannot send packet !!!");
-        return -1;
+static void apply_socket_routing_opts(int fd, uint32_t mark, uint32_t outdev) {
+    (void)setsockopt(fd, SOL_SOCKET, SO_MARK, &mark, sizeof(mark));
+    if (outdev != 0) {
+        char ifname[IF_NAMESIZE];
+        if (if_indextoname(outdev, ifname) != NULL) {
+            (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, ifname, strlen(ifname) + 1);
+        }
+    } else {
+        (void)setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, "", 1);
     }
-    
-    if (packet == NULL || len < 20) {
-        LOGE("Invalid packet: ptr=%p, len=%u", packet, len);
-        return -1;
+}
+
+int dpi_send_raw_packet_v4(const uint8_t* packet, uint32_t len,
+                           uint32_t dst_ip, uint32_t mark, uint32_t outdev) {
+#ifdef NETRIX_HOST_TEST
+    if (g_bypass.test_send_fn != NULL) {
+        return g_bypass.test_send_fn(4, packet, len, mark, outdev);
     }
-    
+#endif
+    if (!g_bypass.raw_socket_initialized || g_bypass.raw_socket < 0) return -1;
+    if (packet == NULL || len < 20) return -1;
+
     struct sockaddr_in dst_addr;
     memset(&dst_addr, 0, sizeof(dst_addr));
     dst_addr.sin_family = AF_INET;
     dst_addr.sin_addr.s_addr = dst_ip;
-    
-    LOGD("Sending raw packet: len=%u, dst=%d.%d.%d.%d",
-         len,
-         (dst_ip) & 0xFF,
-         (dst_ip >> 8) & 0xFF,
-         (dst_ip >> 16) & 0xFF,
-         (dst_ip >> 24) & 0xFF);
-    
+
+    pthread_mutex_lock(&g_bypass.raw_sock_lock);
+    apply_socket_routing_opts(g_bypass.raw_socket, mark, outdev);
     ssize_t sent = sendto(g_bypass.raw_socket, packet, len, 0,
                           (struct sockaddr*)&dst_addr, sizeof(dst_addr));
-    
+    pthread_mutex_unlock(&g_bypass.raw_sock_lock);
+
     if (sent < 0) {
-        LOGE("!!! sendto FAILED: %s (errno=%d) !!!", strerror(errno), errno);
+        LOGE("IPv4 sendto failed (mark=0x%x outdev=%u): %s (errno=%d)",
+             mark, outdev, strerror(errno), errno);
         return -1;
     }
-    
-    if ((uint32_t)sent != len) {
-        LOGD("Partial send: %zd/%u", sent, len);
-    } else {
-        LOGD("Sent OK: %zd bytes", sent);
-    }
-    
     return 0;
 }
 
-/**
- * Set packet mark
- */
+int dpi_send_raw_packet_v6(const uint8_t* packet, uint32_t len,
+                           const uint8_t dst_ip6[16], uint32_t mark, uint32_t outdev) {
+#ifdef NETRIX_HOST_TEST
+    if (g_bypass.test_send_fn != NULL) {
+        return g_bypass.test_send_fn(6, packet, len, mark, outdev);
+    }
+#endif
+    if (!g_bypass.raw_socket_initialized || g_bypass.raw_socket6 < 0) return -1;
+    if (packet == NULL || len < 40 || dst_ip6 == NULL) return -1;
+
+    struct sockaddr_in6 dst_addr6;
+    memset(&dst_addr6, 0, sizeof(dst_addr6));
+    dst_addr6.sin6_family = AF_INET6;
+    dst_addr6.sin6_port = 0; // Must be 0 for IPPROTO_RAW on Linux.
+    memcpy(&dst_addr6.sin6_addr, dst_ip6, 16);
+
+    pthread_mutex_lock(&g_bypass.raw_sock_lock);
+    apply_socket_routing_opts(g_bypass.raw_socket6, mark, outdev);
+    ssize_t sent = sendto(g_bypass.raw_socket6, packet, len, 0,
+                          (struct sockaddr*)&dst_addr6, sizeof(dst_addr6));
+    pthread_mutex_unlock(&g_bypass.raw_sock_lock);
+
+    if (sent < 0) {
+        LOGE("IPv6 sendto failed (mark=0x%x outdev=%u): %s (errno=%d)",
+             mark, outdev, strerror(errno), errno);
+        return -1;
+    }
+    return 0;
+}
+
+int dpi_send_raw_packet(const uint8_t* packet, uint32_t len, uint32_t dst_ip) {
+    return dpi_send_raw_packet_v4(packet, len, dst_ip, 0, 0);
+}
+
 void dpi_set_packet_mark(uint32_t mark) {
     pthread_mutex_lock(&g_bypass.lock);
     g_bypass.packet_mark = mark;
-    
-    // Intentionally do not apply SO_MARK on Android; see dpi_raw_socket_init().
-    (void)mark;
-    
     pthread_mutex_unlock(&g_bypass.lock);
 }
-

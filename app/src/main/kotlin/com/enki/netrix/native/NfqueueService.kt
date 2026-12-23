@@ -219,7 +219,7 @@ class NfqueueService : Service() {
         // Convert settings to daemon format
         Log.i(TAG, "[DEBUG] Step 5: Preparing daemon settings...")
         val daemonSettings = NfqueueSettings(
-            method = _settings.desyncMethod.name,
+            method = _settings.desyncMethod.forRootDaemon().name,
             firstPacketSize = _settings.firstPacketSize,
             splitDelay = _settings.splitDelay.toInt(),
             splitCount = _settings.splitCount,
@@ -227,7 +227,8 @@ class NfqueueService : Service() {
             desyncHttp = _settings.desyncHttp,
             mixHostCase = _settings.mixHostCase,
             blockQuic = _settings.blockQuic,
-            fakeTtl = _settings.fakeTtl
+            fakeTtl = _settings.fakeTtl,
+            whitelist = _settings.whitelist
         )
         Log.i(TAG, "[DEBUG] Daemon settings: $daemonSettings")
         
@@ -290,7 +291,7 @@ class NfqueueService : Service() {
         loadSettings()
         
         val daemonSettings = NfqueueSettings(
-            method = _settings.desyncMethod.name,
+            method = _settings.desyncMethod.forRootDaemon().name,
             firstPacketSize = _settings.firstPacketSize,
             splitDelay = _settings.splitDelay.toInt(),
             splitCount = _settings.splitCount,
@@ -298,7 +299,8 @@ class NfqueueService : Service() {
             desyncHttp = _settings.desyncHttp,
             mixHostCase = _settings.mixHostCase,
             blockQuic = _settings.blockQuic,
-            fakeTtl = _settings.fakeTtl
+            fakeTtl = _settings.fakeTtl,
+            whitelist = _settings.whitelist
         )
         
         DaemonController.updateSettings(daemonSettings)

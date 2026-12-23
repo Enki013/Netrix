@@ -28,14 +28,19 @@ typedef enum {
 // Packet info structure passed to callback
 typedef struct {
     uint32_t packet_id;        // Unique packet ID for verdict
-    uint32_t mark;             // Packet mark
+    uint32_t mark;             // Original skb->mark (Android netd fwmark)
+    uint32_t outdev;           // Outgoing interface index (NFQA_IFINDEX_OUTDEV)
     uint8_t* payload;          // Packet payload (IP header + data)
     uint32_t payload_len;      // Payload length
-    uint8_t protocol;          // IP protocol (6=TCP, 17=UDP)
-    uint32_t src_ip;           // Source IP (network byte order)
-    uint32_t dst_ip;           // Destination IP (network byte order)
+    uint8_t ip_version;        // 4 or 6
+    uint8_t protocol;          // Final transport protocol (6=TCP, 17=UDP)
+    uint32_t src_ip;           // IPv4 source IP (network byte order)
+    uint32_t dst_ip;           // IPv4 dest IP (network byte order)
+    uint8_t src_ip6[16];       // IPv6 source IP
+    uint8_t dst_ip6[16];       // IPv6 dest IP
     uint16_t src_port;         // Source port (host byte order)
     uint16_t dst_port;         // Destination port (host byte order)
+    uint32_t l4_offset;        // Byte offset to TCP/UDP header
 } NfqueuePacket;
 
 // Callback type for packet handling
