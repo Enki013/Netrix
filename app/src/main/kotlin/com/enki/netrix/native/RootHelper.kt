@@ -275,32 +275,32 @@ object RootHelper {
             return false
         }
 
-        Log.i(TAG, "Clearing iptables NFQUEUE rules")
+        Log.i(TAG, "Clearing iptables/ip6tables NFQUEUE rules")
 
-        // Delete all NFQUEUE/bypass rules from OUTPUT chain. Keep legacy mark
-        // cleanup because old app versions used SO_MARK before switching to
-        // the root-owner bypass rule.
-        // Run multiple times to clear duplicate matching rules.
-        repeat(10) {
+        for (ipt in listOf("iptables", "ip6tables")) {
             executeAsRoot(
-                "iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null"
-            )
-            executeAsRoot(
-                "iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null"
-            )
-            executeAsRoot(
-                "iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num $QUEUE_NUM 2>/dev/null"
-            )
-            executeAsRoot(
-                "iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num $QUEUE_NUM --queue-bypass 2>/dev/null"
-            )
-            executeAsRoot(
-                "iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num $QUEUE_NUM 2>/dev/null"
-            )
-            executeAsRoot(
-                "iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num $QUEUE_NUM --queue-bypass 2>/dev/null"
+                "command -v $ipt >/dev/null 2>&1 && (" +
+                    "for i in 1 2 3 4 5; do $ipt -t mangle -D OUTPUT -j NETRIX_OUT 2>/dev/null || break; done; " +
+                    "$ipt -t mangle -F NETRIX_OUT 2>/dev/null; " +
+                    "$ipt -t mangle -X NETRIX_OUT 2>/dev/null; " +
+                    "for i in 1 2 3 4 5; do $ipt -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null || break; done; " +
+                    "$ipt -t filter -F NETRIX_QUIC 2>/dev/null; " +
+                    "$ipt -t filter -X NETRIX_QUIC 2>/dev/null" +
+                ") || true"
             )
         }
+
+        // Delete legacy OUTPUT rules from older app versions.
+        executeAsRoot(
+            "for i in 1 2 3 4 5; do " +
+                "iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null; " +
+                "iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null; " +
+                "iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num $QUEUE_NUM 2>/dev/null; " +
+                "iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num $QUEUE_NUM --queue-bypass 2>/dev/null; " +
+                "iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num $QUEUE_NUM 2>/dev/null; " +
+                "iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num $QUEUE_NUM --queue-bypass 2>/dev/null; " +
+            "done; true"
+        )
 
         return true
     }

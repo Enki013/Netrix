@@ -35,6 +35,7 @@ import androidx.compose.ui.unit.sp
 import com.enki.netrix.R
 import com.enki.netrix.data.DpiSettings
 import com.enki.netrix.data.SettingsRepository
+import com.enki.netrix.native.NfqueueService
 import com.enki.netrix.vpn.BypassVpnService
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -70,8 +71,9 @@ fun WhitelistScreen(
         settings = newSettings
         scope.launch { 
             SettingsRepository.updateSettings(newSettings)
-            // Apply new settings if VPN is running
+            // Apply new whitelist if VPN or root daemon is running
             BypassVpnService.reloadSettings(context)
+            NfqueueService.reloadSettings(context)
         }
     }
 

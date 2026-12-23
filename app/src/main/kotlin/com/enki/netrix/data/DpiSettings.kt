@@ -13,17 +13,18 @@ data class DpiSettings(
     
     val whitelist: Set<String> = DEFAULT_WHITELIST,
     
-    val desyncMethod: DesyncMethod = DesyncMethod.SPLIT,
+    val desyncMethod: DesyncMethod = DesyncMethod.TLS_RECORD_SPLIT,
     val desyncHttp: Boolean = true,
     val desyncHttps: Boolean = DEFAULT_DESYNC_HTTPS,
     val firstPacketSize: Int = 2,
-    val splitDelay: Long = 50L,
+    val splitDelay: Long = 10L,
     val mixHostCase: Boolean = true,
     val splitCount: Int = 4,
     val fakeHex: String = "474554202f20485454502f312e300d0a0d0a", 
     val fakeCount: Int = 1,
     /** Root gecit-style fake ClientHello TTL. Low enough to reach DPI, not origin. */
-    val fakeTtl: Int = 8,
+    val fakeTtl: Int = 4,
+    val useDoh: Boolean = true,
     val customDnsEnabled: Boolean = false, 
     val customDns: String = "94.140.14.14",
     val customDns2: String = "94.140.15.15",
@@ -192,64 +193,36 @@ data class DpiSettings(
             "aa.com.tr",
             "trt.net.tr", "trthaber.com", "trtizle.com",
             "basinhaber.gov.tr",
-            // Android / Google critical services. Global stream-level HTTPS desync can
-            // break Play Services, Auth and Cronet background traffic, so keep these
-            // off the default bypass path unless the user explicitly removes them.
-            "google.com",
+            // Android system / Play core services. Keep these off the default bypass
+            // path unless explicitly removed so Play Store and system checks stay stable.
             "gstatic.com",
             "googleapis.com",
-            "googleusercontent.com",
             "android.com",
             "gvt1.com",
-            "play.google.com",
-            // Modern CDN / media / social traffic is especially sensitive to
-            // stream-level TLS ClientHello fragmentation in VpnService mode.
-            // Keep these default-skipped so Netrix does not break everyday apps
-            // with ERR_SSL_BAD_RECORD_MAC_ALERT / decode_error collateral damage.
-            "youtube.com",
-            "googlevideo.com",
-            "ytimg.com",
-            "ggpht.com",
-            "cloudflare.com",
-            "facebook.com",
-            "fbcdn.net",
-            "instagram.com",
-            "cdninstagram.com",
-            "whatsapp.net"
+            "play.google.com"
         )
 
         /**
-         * Compatibility-safe default for the normal VpnService path.
-         * Users can still enable HTTPS desync explicitly from settings when they
-         * need aggressive bypass for a specific network, but it should not be on
-         * by default because it can corrupt modern CDN/Cronet TLS streams.
+         * Enable HTTPS ClientHello desync by default. With ordered TCP queuing,
+         * retransmit suppression, and SNI/TLS-record splitting, HTTPS bypass is
+         * safe and required for modern DPI circumvention.
          */
-        const val DEFAULT_DESYNC_HTTPS = false
+        const val DEFAULT_DESYNC_HTTPS = true
 
         /**
-         * Normal VpnService mode is implemented as a userspace TCP/UDP proxy.
-         * Keep high-volume background apps with very strict Cronet/QUIC/TLS
-         * behavior outside the tunnel by default so Netrix cannot destabilize
-         * sign-in, push, social feeds or media playback while the browser still
-         * gets the VPN path.
+         * Keep only core system/store packages outside the VPN tunnel by default so
+         * user apps and browsers (including YouTube, Instagram, WhatsApp) receive DPI bypass.
          */
         val DEFAULT_DISALLOWED_VPN_PACKAGES = setOf(
             "com.google.android.gms",
-            "com.google.android.googlequicksearchbox",
-            "com.android.vending",
-            "com.google.android.youtube",
-            "com.google.android.apps.youtube.music",
-            "com.google.android.videos",
-            "com.instagram.android",
-            "com.facebook.katana",
-            "com.facebook.orca",
-            "com.whatsapp"
+            "com.android.vending"
         )
     }
 }
 
 enum class BypassMode { FULL }
 enum class DesyncMethod {
+    TLS_RECORD_SPLIT,
     SPLIT,
     SPLIT_REVERSE,
     DISORDER,
@@ -266,18 +239,23 @@ enum class DesyncMethod {
     }
 
     fun safeForVpnStream(): DesyncMethod = when (this) {
-        SPLIT, FAKE -> this
-        SPLIT_REVERSE, DISORDER, DISORDER_REVERSE -> SPLIT
-        // Root-only raw packet injection cannot be represented safely on the
-        // VpnService socket-stream path, so fall back to the existing fake mode.
-        GECIT_FAKE -> FAKE
+        TLS_RECORD_SPLIT, SPLIT, DISORDER -> this
+        SPLIT_REVERSE, DISORDER_REVERSE -> SPLIT
+        // Raw fake injection without low TTL corrupts the upstream TLS stream on
+        // a normal userspace TCP socket, so fall back to TLS record splitting.
+        FAKE, GECIT_FAKE -> TLS_RECORD_SPLIT
+    }
+
+    fun forRootDaemon(): DesyncMethod = when (this) {
+        TLS_RECORD_SPLIT -> SPLIT
+        else -> this
     }
 
     companion object {
         private fun parse(value: String?): DesyncMethod = try {
-            valueOf(value ?: SPLIT.name)
+            valueOf(value ?: TLS_RECORD_SPLIT.name)
         } catch (_: Exception) {
-            SPLIT
+            TLS_RECORD_SPLIT
         }
 
         fun fromVpnPreference(value: String?): DesyncMethod = parse(value).safeForVpnStream()

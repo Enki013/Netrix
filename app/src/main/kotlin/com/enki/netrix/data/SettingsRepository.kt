@@ -34,9 +34,9 @@ object SettingsRepository {
         
         val useRootMode = prefs.getBoolean("use_root_mode", false)
         val desyncMethod = if (useRootMode) {
-            DesyncMethod.fromRootPreference(prefs.getString("desync_method", "SPLIT"))
+            DesyncMethod.fromRootPreference(prefs.getString("desync_method", DesyncMethod.TLS_RECORD_SPLIT.name))
         } else {
-            DesyncMethod.fromVpnPreference(prefs.getString("desync_method", "SPLIT"))
+            DesyncMethod.fromVpnPreference(prefs.getString("desync_method", DesyncMethod.TLS_RECORD_SPLIT.name))
         }
 
         return DpiSettings(
@@ -55,12 +55,13 @@ object SettingsRepository {
             desyncHttp = prefs.getBoolean("desync_http", true),
             desyncHttps = prefs.getBoolean("desync_https", DpiSettings.DEFAULT_DESYNC_HTTPS),
             firstPacketSize = prefs.getInt("first_packet_size", 2),
-            splitDelay = prefs.getLong("split_delay", 50L),
+            splitDelay = prefs.getLong("split_delay", 10L),
             mixHostCase = prefs.getBoolean("mix_host_case", true),
             splitCount = prefs.getInt("split_count", 4),
             fakeHex = prefs.getString("fake_hex", "474554202f20485454502f312e300d0a0d0a") ?: "474554202f20485454502f312e300d0a0d0a",
             fakeCount = prefs.getInt("fake_count", 1),
-            fakeTtl = prefs.getInt("fake_ttl", 8),
+            fakeTtl = prefs.getInt("fake_ttl", 4),
+            useDoh = prefs.getBoolean("use_doh", true),
             customDnsEnabled = prefs.getBoolean("dns_enabled", false),
             customDns = prefs.getString("dns1", "94.140.14.14") ?: "94.140.14.14",
             customDns2 = prefs.getString("dns2", "94.140.15.15") ?: "94.140.15.15",
@@ -92,6 +93,7 @@ object SettingsRepository {
             putString("fake_hex", settings.fakeHex)
             putInt("fake_count", settings.fakeCount)
             putInt("fake_ttl", settings.fakeTtl)
+            putBoolean("use_doh", settings.useDoh)
             putBoolean("dns_enabled", settings.customDnsEnabled)
             putString("dns1", settings.customDns)
             putString("dns2", settings.customDns2)

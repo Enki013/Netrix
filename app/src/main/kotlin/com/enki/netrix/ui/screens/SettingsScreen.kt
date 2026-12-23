@@ -15,6 +15,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -94,31 +95,58 @@ fun SettingsScreen(
             item {
                 SettingsSection(title = stringResource(R.string.settings_bypass_method)) {
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            FilterChip(
-                                selected = settings.desyncMethod == DesyncMethod.SPLIT,
-                                onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT)) },
-                                label = { Text(stringResource(R.string.bypass_split)) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            FilterChip(
-                                selected = settings.desyncMethod == DesyncMethod.DISORDER,
-                                onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
-                                label = { Text(stringResource(R.string.bypass_disorder)) },
-                                modifier = Modifier.weight(1f)
-                            )
-                            FilterChip(
-                                selected = settings.desyncMethod == DesyncMethod.FAKE,
-                                onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.FAKE)) },
-                                label = { Text(stringResource(R.string.bypass_fake)) },
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                        if (settings.useRootMode) {
+                        if (!settings.useRootMode) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.TLS_RECORD_SPLIT,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.TLS_RECORD_SPLIT)) },
+                                    label = { Text(stringResource(R.string.bypass_tls_record)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.SPLIT,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT)) },
+                                    label = { Text(stringResource(R.string.bypass_split)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.DISORDER,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
+                                    label = { Text(stringResource(R.string.bypass_disorder)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
+                        } else {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.SPLIT,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT)) },
+                                    label = { Text(stringResource(R.string.bypass_split)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.SPLIT_REVERSE,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT_REVERSE)) },
+                                    label = { Text(stringResource(R.string.bypass_split_reverse)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.DISORDER,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
+                                    label = { Text(stringResource(R.string.bypass_disorder)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                            }
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
+                                FilterChip(
+                                    selected = settings.desyncMethod == DesyncMethod.FAKE,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.FAKE)) },
+                                    label = { Text(stringResource(R.string.bypass_fake)) },
+                                    modifier = Modifier.weight(1f)
+                                )
                                 FilterChip(
                                     selected = settings.desyncMethod == DesyncMethod.GECIT_FAKE,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.GECIT_FAKE)) },
@@ -136,25 +164,20 @@ fun SettingsScreen(
             // === 2. ADVANCED SETTINGS ===
             item {
                 SettingsSection(title = stringResource(R.string.settings_advanced)) {
-                    // Split position: For SPLIT and FAKE
-                    if (settings.desyncMethod in listOf(DesyncMethod.SPLIT, DesyncMethod.FAKE)) {
-                        SettingsSliderRow(stringResource(R.string.advanced_split_position), settings.firstPacketSize.toFloat(), 1f..10f, { updateSettings(settings.copy(firstPacketSize = it.toInt())) }, "${settings.firstPacketSize}. byte")
+                    // Split position: fallback offset when SNI/Host is unavailable
+                    if (settings.desyncMethod in listOf(
+                            DesyncMethod.TLS_RECORD_SPLIT,
+                            DesyncMethod.SPLIT,
+                            DesyncMethod.SPLIT_REVERSE,
+                            DesyncMethod.FAKE,
+                            DesyncMethod.GECIT_FAKE
+                        )
+                    ) {
+                        SettingsSliderRow(stringResource(R.string.advanced_split_position), settings.firstPacketSize.toFloat(), 1f..64f, { updateSettings(settings.copy(firstPacketSize = it.toInt())) }, "${settings.firstPacketSize}. byte")
                     }
                     // Fragment count: For DISORDER
                     if (settings.desyncMethod == DesyncMethod.DISORDER) {
-                        SettingsSliderRow(stringResource(R.string.advanced_fragment_count), settings.splitCount.toFloat(), 2f..20f, { updateSettings(settings.copy(splitCount = it.toInt())) }, "${settings.splitCount}")
-                    }
-                    // Fake hex: Only for FAKE method
-                    if (settings.desyncMethod == DesyncMethod.FAKE) {
-                        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                            Text(stringResource(R.string.advanced_fake_hex), style = MaterialTheme.typography.bodyMedium)
-                            OutlinedTextField(
-                                value = settings.fakeHex,
-                                onValueChange = { updateSettings(settings.copy(fakeHex = it)) },
-                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                                singleLine = true
-                            )
-                        }
+                        SettingsSliderRow(stringResource(R.string.advanced_fragment_count), settings.splitCount.toFloat(), 2f..10f, { updateSettings(settings.copy(splitCount = it.toInt())) }, "${settings.splitCount}")
                     }
                     if (settings.desyncMethod == DesyncMethod.GECIT_FAKE) {
                         SettingsSliderRow(
@@ -165,7 +188,7 @@ fun SettingsScreen(
                             "${settings.fakeTtl}"
                         )
                     }
-                    // Delay: 0-100ms (default 50ms)
+                    // Delay: 0-100ms (default 10ms)
                     SettingsSliderRow(stringResource(R.string.advanced_delay), settings.splitDelay.toFloat(), 0f..100f, { updateSettings(settings.copy(splitDelay = it.toLong())) }, "${settings.splitDelay}")
                     SettingsSwitchRow(Icons.Default.TextFields, stringResource(R.string.advanced_host_mixing), stringResource(R.string.advanced_host_mixing_desc), settings.mixHostCase) { updateSettings(settings.copy(mixHostCase = it)) }
                 }
@@ -174,6 +197,17 @@ fun SettingsScreen(
             // === 3. DNS AND CONNECTION ===
             item {
                 SettingsSection(title = stringResource(R.string.settings_dns_connection)) {
+                    SettingsSwitchRow(
+                        icon = Icons.Default.Lock,
+                        title = stringResource(R.string.dns_doh),
+                        subtitle = if (settings.useRootMode) {
+                            stringResource(R.string.dns_doh_vpn_only)
+                        } else {
+                            stringResource(R.string.dns_doh_desc)
+                        },
+                        checked = settings.useDoh && !settings.useRootMode,
+                        enabled = !settings.useRootMode
+                    ) { updateSettings(settings.copy(useDoh = it)) }
                     SettingsSwitchRow(Icons.Default.Dns, stringResource(R.string.dns_custom), stringResource(R.string.dns_custom_desc), settings.customDnsEnabled) { updateSettings(settings.copy(customDnsEnabled = it)) }
                     if (settings.customDnsEnabled) {
                         SingleChoiceRow(settings.customDns, listOf("94.140.14.14" to stringResource(R.string.dns_adguard), "76.76.2.2" to stringResource(R.string.dns_controld), "1.1.1.1" to stringResource(R.string.dns_cloudflare))) { 
@@ -293,7 +327,12 @@ fun SettingsScreen(
                         checked = settings.useRootMode && isRooted && isNfqueueAvailable,
                         onCheckedChange = { 
                             if (isRooted && isNfqueueAvailable) {
-                                updateSettings(settings.copy(useRootMode = it))
+                                val nextMethod = if (it) {
+                                    settings.desyncMethod.forRootDaemon()
+                                } else {
+                                    settings.desyncMethod.safeForVpnStream()
+                                }
+                                updateSettings(settings.copy(useRootMode = it, desyncMethod = nextMethod))
                             }
                         }
                     )
@@ -401,6 +440,7 @@ fun SettingsSwitchRow(
     title: String,
     subtitle: String? = null,
     checked: Boolean,
+    enabled: Boolean = true,
     onCheckedChange: (Boolean) -> Unit
 ) {
     val containerColor = if (checked) {
@@ -418,7 +458,8 @@ fun SettingsSwitchRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .toggleable(value = checked, onValueChange = onCheckedChange)
+            .toggleable(value = checked, enabled = enabled, onValueChange = onCheckedChange)
+            .alpha(if (enabled) 1f else 0.5f)
             .padding(horizontal = 16.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -458,7 +499,8 @@ fun SettingsSwitchRow(
         // Switch (visual only - click handled by Row)
         Switch(
             checked = checked,
-            onCheckedChange = null
+            onCheckedChange = null,
+            enabled = enabled
         )
     }
 }

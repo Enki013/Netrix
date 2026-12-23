@@ -48,13 +48,15 @@
     <string name="settings_reset_default">Reset to Default</string>
     
     <!-- Settings - Bypass Methods -->
+    <string name="bypass_tls_record">TLS Record</string>
     <string name="bypass_split">Split</string>
+    <string name="bypass_split_reverse">Reverse Split</string>
     <string name="bypass_disorder">Disorder</string>
     <string name="bypass_fake">Fake</string>
     <string name="bypass_gecit_fake">Gecit Fake</string>
     
     <string name="bypass_https_desync">HTTPS Desync</string>
-    <string name="bypass_https_desync_desc">Advanced: process secure connections (TLS). Off by default for compatibility.</string>
+    <string name="bypass_https_desync_desc">Process secure HTTPS (TLS) connections</string>
     <string name="bypass_http_desync">HTTP Desync</string>
     <string name="bypass_http_desync_desc">Process unencrypted connections</string>
     
@@ -69,6 +71,9 @@
     <string name="advanced_host_mixing_desc">Host → hoSt</string>
     
     <!-- Settings - DNS & Connection -->
+    <string name="dns_doh">Encrypted DNS (DoH)</string>
+    <string name="dns_doh_desc">Bypass ISP DNS blocking via HTTPS</string>
+    <string name="dns_doh_vpn_only">VPN mode only (inactive in Root mode)</string>
     <string name="dns_custom">Custom DNS</string>
     <string name="dns_custom_desc">Ad blocking and privacy</string>
     <string name="dns_adguard">AdGuard</string>
