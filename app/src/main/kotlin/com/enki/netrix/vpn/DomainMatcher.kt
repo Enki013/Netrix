@@ -6,6 +6,23 @@ package com.enki.netrix.vpn
  * substring matching because `evilgoogle.com` must not match `google.com`.
  */
 object DomainMatcher {
+    const val MAX_ENTRY_BYTES = 255
+    const val MAX_ENTRIES = 4096
+
+    fun normalizeEntry(raw: String): String {
+        return raw.trim()
+            .replace("https://", "")
+            .replace("http://", "")
+            .replace("www.", "")
+            .trimStart('/')
+            .trimEnd { it == '/' || it == '.' }
+    }
+
+    fun isValidEntry(entry: String): Boolean {
+        if (entry.isEmpty()) return false
+        return entry.toByteArray(Charsets.UTF_8).size <= MAX_ENTRY_BYTES
+    }
+
     fun isWhitelisted(host: String?, whitelist: Set<String>): Boolean {
         val normalizedHost = host
             ?.trim()

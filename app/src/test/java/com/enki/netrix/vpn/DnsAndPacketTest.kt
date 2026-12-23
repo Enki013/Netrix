@@ -268,4 +268,25 @@ class DnsAndPacketTest {
         val unspec = ipv6.copyOf().also { for (i in 8 until 24) it[i] = 0 }
         assertNull(PacketBuilder.buildIpv6Unreachable(unspec, unspec.size))
     }
+
+    @Test
+    fun resolverScopeSeparatesFallbackDestinationsForDefaultDoh() {
+        val dns1 = InetAddress.getByName("1.1.1.1")
+        val dns2 = InetAddress.getByName("8.8.8.8")
+        val dohDefault = com.enki.netrix.data.DpiSettings(useDoh = true, customDnsEnabled = false)
+        assertEquals("doh:default:1.1.1.1", UdpConnection.resolverScopeFor(dohDefault, dns1))
+        assertEquals("doh:default:8.8.8.8", UdpConnection.resolverScopeFor(dohDefault, dns2))
+
+        val dohCustom = com.enki.netrix.data.DpiSettings(
+            useDoh = true,
+            customDnsEnabled = true,
+            customDns = "94.140.14.14"
+        )
+        assertEquals("doh:94.140.14.14", UdpConnection.resolverScopeFor(dohCustom, dns1))
+        assertEquals("doh:94.140.14.14", UdpConnection.resolverScopeFor(dohCustom, dns2))
+
+        val udpDefault = com.enki.netrix.data.DpiSettings(useDoh = false, customDnsEnabled = false)
+        assertEquals("udp:1.1.1.1", UdpConnection.resolverScopeFor(udpDefault, dns1))
+        assertEquals("udp:8.8.8.8", UdpConnection.resolverScopeFor(udpDefault, dns2))
+    }
 }

@@ -120,6 +120,8 @@
     <string name="whitelist_add">Ekle</string>
     <string name="whitelist_save">Kaydet</string>
     <string name="whitelist_cancel">İptal</string>
+    <string name="whitelist_entry_too_long">Alan adı en fazla %d bayt olabilir.</string>
+    <string name="whitelist_limit_reached">Beyaz liste sınırı (%d kayıt) aşıldı.</string>
     
     <!-- Log Screen -->
     <string name="log_title">Log Kayıtları</string>
@@ -141,6 +143,7 @@
     <string name="root_daemon_error">Daemon binary bulunamadı veya başlatılamadı</string>
     <string name="root_nfqueue_starting">NFQUEUE başlatılıyor…</string>
     <string name="root_nfqueue_failed">NFQUEUE başlatılamadı</string>
+    <string name="root_settings_update_failed">Ayar güncellemesi daemon tarafından reddedildi</string>
     <string name="root_bypass_active">DPI bypass aktif - kernel modu</string>
     <string name="root_connection_lost">Bağlantı kesildi</string>
     <string name="root_notification_title">Netrix (Root)</string>

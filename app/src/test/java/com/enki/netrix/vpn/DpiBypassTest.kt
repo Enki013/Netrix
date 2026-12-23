@@ -195,4 +195,25 @@ class DpiBypassTest {
         assertEquals(1, out.chunks.size)
         assertContentEquals(hello, out.combined())
     }
+
+    @Test
+    fun detectsIncompleteHttpRequestPrefixForReassembly() {
+        val part1 = "GET /split HTTP/1.".toByteArray(Charsets.ISO_8859_1)
+        val part2 = "1\r\nHost: blocked.example.com\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+        assertTrue(DpiBypass.needsMoreHttpBytes(part1))
+        assertFalse(DpiBypass.isHttpRequest(part1))
+
+        val combined = part1 + part2
+        assertFalse(DpiBypass.needsMoreHttpBytes(combined))
+        assertTrue(DpiBypass.isHttpRequest(combined))
+
+        assertTrue(DpiBypass.needsMoreHttpBytes("GET /split".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(DpiBypass.needsMoreHttpBytes("PROPFIND /dav".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(DpiBypass.needsMoreHttpBytes("GET / HTTP/1.1\r\nHost: blocked.example.com".toByteArray(Charsets.ISO_8859_1)))
+
+        assertFalse(DpiBypass.needsMoreHttpBytes("SSH-2.0-OpenSSH_9.0\r\n".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(DpiBypass.needsMoreHttpBytes("PRI * HTTP/2.0\r\n".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(DpiBypass.needsMoreHttpBytes(byteArrayOf(0x16, 0x03, 0x01, 0x00, 0x20)))
+        assertFalse(DpiBypass.needsMoreHttpBytes(("GET /" + "a".repeat(2050)).toByteArray(Charsets.ISO_8859_1)))
+    }
 }

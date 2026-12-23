@@ -403,7 +403,12 @@ object DaemonController {
             val settingsJson = settings.toJson()
             val response = sendCommand("""{"cmd":"settings","settings":$settingsJson}""")
             val json = JSONObject(response)
-            json.optString("status") == "ok"
+            if (json.optString("status") == "ok") {
+                true
+            } else {
+                Log.e(TAG, "Failed to update settings: ${json.optString("message")}")
+                false
+            }
         } catch (e: Exception) {
             Log.e(TAG, "Error updating settings: ${e.message}")
             false

@@ -196,17 +196,20 @@ fun SettingsScreen(
 
             // === 3. DNS AND CONNECTION ===
             item {
+                val isVpnRunning by BypassVpnService.isRunning.collectAsState()
+                val dohDisabledByRoot = settings.useRootMode && !isVpnRunning
+
                 SettingsSection(title = stringResource(R.string.settings_dns_connection)) {
                     SettingsSwitchRow(
                         icon = Icons.Default.Lock,
                         title = stringResource(R.string.dns_doh),
-                        subtitle = if (settings.useRootMode) {
+                        subtitle = if (dohDisabledByRoot) {
                             stringResource(R.string.dns_doh_vpn_only)
                         } else {
                             stringResource(R.string.dns_doh_desc)
                         },
-                        checked = settings.useDoh && !settings.useRootMode,
-                        enabled = !settings.useRootMode
+                        checked = settings.useDoh && !dohDisabledByRoot,
+                        enabled = !dohDisabledByRoot
                     ) { updateSettings(settings.copy(useDoh = it)) }
                     SettingsSwitchRow(Icons.Default.Dns, stringResource(R.string.dns_custom), stringResource(R.string.dns_custom_desc), settings.customDnsEnabled) { updateSettings(settings.copy(customDnsEnabled = it)) }
                     if (settings.customDnsEnabled) {

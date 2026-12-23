@@ -79,6 +79,10 @@ class BypassVpnService : VpnService() {
         val bytesOut: Long = 0
     )
     
+    private val lifecycleLock = Any()
+    private var vpnGeneration = 0L
+    private var lastStartId: Int = -1
+
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnInput: FileInputStream? = null
     private var vpnOutput: FileOutputStream? = null
@@ -145,7 +149,7 @@ class BypassVpnService : VpnService() {
             }
             else -> {
                 loadSettingsDirectly()
-                startVpn()
+                startVpn(startId)
                 START_STICKY
             }
         }
@@ -156,22 +160,34 @@ class BypassVpnService : VpnService() {
      * This updates settings without restarting the VPN when settings change.
      */
     private fun reloadSettingsInternal() {
-        if (!running) return
-        
-        Log.i(TAG, "Reloading settings while VPN is running...")
-        loadSettingsDirectly()
-        
+        val currentTcp: TcpConnection?
+        val currentUdp: UdpConnection?
+        synchronized(lifecycleLock) {
+            if (!running) return
+            Log.i(TAG, "Reloading settings while VPN is running...")
+            loadSettingsDirectly()
+            currentTcp = tcpHandler
+            currentUdp = udpHandler
+        }
+
         // Pass new settings to TCP and UDP handlers
-        tcpHandler?.updateSettings(_settings)
-        udpHandler?.updateSettings(_settings)
-        
+        currentTcp?.updateSettings(_settings)
+        currentUdp?.updateSettings(_settings)
+
         LogManager.enabled = _settings.enableLogs
         Log.i(TAG, "Settings reloaded successfully")
     }
     
-    private fun startVpn() {
-        if (running) return
-        
+    private fun startVpn(startId: Int) {
+        synchronized(lifecycleLock) {
+            if (running) return
+            val sessionGen = ++vpnGeneration
+            lastStartId = startId
+            startVpnLocked(sessionGen, startId)
+        }
+    }
+
+    private fun startVpnLocked(sessionGen: Long, startId: Int) {
         Log.i(TAG, "Starting Netrix...")
         // Root NFQUEUE mode and the normal VpnService tunnel must never run
         // together: otherwise traffic can be TCP-proxied through tun0 and then
@@ -230,50 +246,63 @@ class BypassVpnService : VpnService() {
                 }
             }
             
-            vpnInterface = builder.establish()
+            val established = builder.establish()
             
-            if (vpnInterface == null) {
+            if (established == null) {
                 Log.e(TAG, "Failed to establish VPN")
-                stopSelf()
+                stopSelf(startId)
                 return
             }
-            
-            vpnInput = FileInputStream(vpnInterface!!.fileDescriptor)
-            vpnOutput = FileOutputStream(vpnInterface!!.fileDescriptor)
-            tunWriter = TunWriter(vpnOutput!!) { err ->
+
+            vpnInterface = established
+            val input = FileInputStream(established.fileDescriptor)
+            val output = FileOutputStream(established.fileDescriptor)
+            vpnInput = input
+            vpnOutput = output
+
+            lateinit var writer: TunWriter
+            writer = TunWriter(output) { err ->
                 Log.e(TAG, "TUN writer failed, stopping VPN: ${err.message}")
-                Thread({ stopVpn() }, "Netrix-TunFailureStop").apply {
+                Thread({ stopVpn(expectedGeneration = sessionGen, failedWriter = writer) }, "Netrix-TunFailureStop").apply {
                     isDaemon = true
                     start()
                 }
             }
+            tunWriter = writer
             
-            tcpHandler = TcpConnection(this, tunWriter!!, settings)
-            udpHandler = UdpConnection(this, tunWriter!!, settings)
+            val tcp = TcpConnection(this, writer, settings)
+            val udp = UdpConnection(this, writer, settings)
+            tcpHandler = tcp
+            udpHandler = udp
             
             running = true
             _isRunning.value = true
             
-            Thread({ runVpnLoop() }, "Netrix-Loop").start()
+            Thread({ runVpnLoop(sessionGen, input, tcp, udp, writer) }, "Netrix-Loop").start()
             Log.i(TAG, "Netrix started successfully")
             
         } catch (e: Exception) {
             Log.e(TAG, "Error starting VPN: ${e.message}")
-            stopVpn()
+            stopVpnLocked(startIdToStop = startId)
         }
     }
     
-    private fun runVpnLoop() {
+    private fun runVpnLoop(
+        sessionGen: Long,
+        input: FileInputStream,
+        tcp: TcpConnection,
+        udp: UdpConnection,
+        writer: TunWriter
+    ) {
         val buffer = ByteBuffer.allocate(32768)
-        val input = vpnInput ?: return
         
-        while (running) {
+        while (running && synchronized(lifecycleLock) { sessionGen == vpnGeneration }) {
             try {
                 buffer.clear()
                 val length = input.read(buffer.array())
                 if (length > 0) {
                     buffer.limit(length)
-                    processPacket(buffer, length)
+                    processPacket(buffer, length, tcp, udp, writer)
                     packetsIn++
                     updateStatsThrottled()
                 } else if (length == 0) {
@@ -282,13 +311,21 @@ class BypassVpnService : VpnService() {
                     break
                 }
             } catch (e: Exception) {
-                if (running) Log.e(TAG, "Loop error: ${e.message}")
+                if (running && synchronized(lifecycleLock) { sessionGen == vpnGeneration }) {
+                    Log.e(TAG, "Loop error: ${e.message}")
+                }
                 break
             }
         }
     }
     
-    private fun processPacket(buffer: ByteBuffer, length: Int) {
+    private fun processPacket(
+        buffer: ByteBuffer,
+        length: Int,
+        tcp: TcpConnection,
+        udp: UdpConnection,
+        writer: TunWriter
+    ) {
         try {
             val raw = buffer.array()
             val version = (raw[0].toInt() ushr 4) and 0x0F
@@ -297,18 +334,18 @@ class BypassVpnService : VpnService() {
                     val packet = Packet(buffer)
                     when (packet.protocol) {
                         Packet.PROTOCOL_TCP -> {
-                            tcpHandler?.processPacket(packet)
+                            tcp.processPacket(packet)
                             packetsOut++
                         }
                         Packet.PROTOCOL_UDP -> {
-                            udpHandler?.processPacket(packet)
+                            udp.processPacket(packet)
                             packetsOut++
                         }
                     }
                 }
                 6 -> {
                     PacketBuilder.buildIpv6Unreachable(raw, length)?.let { icmpv6 ->
-                        tunWriter?.write(icmpv6)
+                        writer.write(icmpv6)
                     }
                 }
             }
@@ -339,35 +376,66 @@ class BypassVpnService : VpnService() {
         )
     }
     
-    private fun stopVpn() {
+    private fun stopVpn(expectedGeneration: Long? = null, failedWriter: TunWriter? = null) {
+        synchronized(lifecycleLock) {
+            if (expectedGeneration != null && expectedGeneration != vpnGeneration) {
+                Log.d(TAG, "Ignoring stale VPN stop request (gen=$expectedGeneration, current=$vpnGeneration)")
+                return
+            }
+            if (failedWriter != null && failedWriter !== tunWriter) {
+                Log.d(TAG, "Ignoring stale TunWriter failure stop request")
+                return
+            }
+            val startIdToStop = if (expectedGeneration != null) lastStartId else null
+            stopVpnLocked(startIdToStop = startIdToStop)
+        }
+    }
+
+    private fun stopVpnLocked(startIdToStop: Int?) {
         // Don't run again if already stopped (prevent duplicate logs)
-        if (!running && vpnInterface == null) {
+        if (!running && vpnInterface == null && tunWriter == null) {
             _isRunning.value = false
-            stopSelf()
+            if (startIdToStop != null && startIdToStop >= 0) {
+                stopSelf(startIdToStop)
+            } else {
+                stopSelf()
+            }
             return
         }
         
         Log.i(TAG, "Stopping Netrix...")
+        vpnGeneration++
         running = false
         updateStats()
         _isRunning.value = false
-        tcpHandler?.stop()
-        udpHandler?.stop()
-        tunWriter?.stop()
-        // Close resources - nothing to do if error occurs
-        runCatching {
-            vpnInput?.close()
-            vpnOutput?.close()
-            vpnInterface?.close()
-        }
+        val tcp = tcpHandler
+        val udp = udpHandler
+        val writer = tunWriter
+        val input = vpnInput
+        val output = vpnOutput
+        val iface = vpnInterface
         vpnInput = null
         vpnOutput = null
         tunWriter = null
         vpnInterface = null
         tcpHandler = null
         udpHandler = null
+
+        tcp?.stop()
+        udp?.stop()
+        writer?.stop()
+        // Close resources - nothing to do if error occurs
+        runCatching {
+            input?.close()
+            output?.close()
+            iface?.close()
+        }
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (startIdToStop != null && startIdToStop >= 0) {
+            stopSelf(startIdToStop)
+        } else {
+            stopSelf()
+        }
         Log.i(TAG, "Netrix stopped")
     }
     

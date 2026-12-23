@@ -241,6 +241,7 @@ class NfqueueService : Service() {
         
         if (!startResult) {
             Log.e(TAG, "[DEBUG] FAILED: NFQUEUE start failed!")
+            LogManager.e("NFQUEUE failed to start (check whitelist entries and daemon logs)")
             updateNotification(getString(R.string.root_nfqueue_failed))
             delay(2000)
             DaemonController.stopDaemon()
@@ -303,8 +304,19 @@ class NfqueueService : Service() {
             whitelist = _settings.whitelist
         )
         
-        DaemonController.updateSettings(daemonSettings)
-        Log.i(TAG, "Settings reloaded")
+        val updated = DaemonController.updateSettings(daemonSettings)
+        if (updated) {
+            Log.i(TAG, "Settings reloaded")
+            if (_isRunning.value) {
+                updateNotification(getString(R.string.root_bypass_active))
+            }
+        } else {
+            Log.e(TAG, "Failed to reload settings in daemon; previous daemon settings remain active")
+            LogManager.e("Root settings update rejected by daemon; previous configuration remains active")
+            if (_isRunning.value) {
+                updateNotification(getString(R.string.root_settings_update_failed))
+            }
+        }
     }
     
     private fun startStatusMonitoring() {

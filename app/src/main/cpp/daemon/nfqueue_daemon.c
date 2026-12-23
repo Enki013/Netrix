@@ -41,6 +41,7 @@ static FILE* log_file = NULL;
 
 static volatile int running = 1;
 static volatile int nfqueue_active = 0;
+static bool fw_incomplete = false;
 static int server_socket = -1;
 static pthread_t nfqueue_thread;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -58,7 +59,7 @@ static int parse_whitelist_entries(const char* cmd, bool* out_present,
 static void free_whitelist_entries(char** entries, int count);
 static void cleanup(void);
 static void write_pid_file(void);
-static int setup_iptables(const DpiBypassSettings* cfg);
+static int setup_iptables_ex(const DpiBypassSettings* cfg, bool* out_incomplete);
 static int clear_iptables(void);
 
 static int send_all(int fd, const char* data, size_t len) {
@@ -337,6 +338,7 @@ static void* nfqueue_thread_func(void* arg) {
 
     pthread_mutex_lock(&state_lock);
     nfqueue_active = 0;
+    fw_incomplete = false;
     pthread_mutex_unlock(&state_lock);
     return NULL;
 }
@@ -545,7 +547,9 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
 
         dpi_bypass_update_settings(&settings);
 
-        if (setup_iptables(&settings) < 0) {
+        bool start_fw_incomplete = false;
+        if (setup_iptables_ex(&settings, &start_fw_incomplete) < 0) {
+            fw_incomplete = false;
             snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"iptables setup failed\"}");
             pthread_mutex_unlock(&state_lock);
             return -1;
@@ -556,11 +560,13 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
             LOG("NFQUEUE INIT FAILED: %s", nfqueue_get_error());
             snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"%s\"}", nfqueue_get_error());
             clear_iptables();
+            fw_incomplete = false;
             pthread_mutex_unlock(&state_lock);
             return -1;
         }
 
         nfqueue_active = 1;
+        fw_incomplete = start_fw_incomplete;
         pthread_mutex_unlock(&state_lock);
 
         if (pthread_create(&nfqueue_thread, NULL, nfqueue_thread_func, NULL) != 0) {
@@ -568,6 +574,7 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
             clear_iptables();
             pthread_mutex_lock(&state_lock);
             nfqueue_active = 0;
+            fw_incomplete = false;
             pthread_mutex_unlock(&state_lock);
             snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"thread creation failed\"}");
             return -1;
@@ -580,6 +587,7 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
         pthread_mutex_lock(&state_lock);
         if (!nfqueue_active) {
             clear_iptables();
+            fw_incomplete = false;
             snprintf(response, resp_size, "{\"status\":\"ok\",\"message\":\"not running\"}");
             pthread_mutex_unlock(&state_lock);
             return 0;
@@ -593,6 +601,7 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
 
         pthread_mutex_lock(&state_lock);
         nfqueue_active = 0;
+        fw_incomplete = false;
         pthread_mutex_unlock(&state_lock);
 
         LOG("NFQUEUE stopped");
@@ -632,22 +641,33 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
             new_settings.desync_https != prev_settings.desync_https ||
             new_settings.desync_http != prev_settings.desync_http ||
             new_settings.block_quic != prev_settings.block_quic;
+        bool need_fw_rebuild = fw_changed || fw_incomplete;
+        bool next_fw_incomplete = fw_incomplete;
 
-        if (nfqueue_active && fw_changed) {
-            if (setup_iptables(&new_settings) < 0) {
+        if (nfqueue_active && need_fw_rebuild) {
+            bool rebuild_incomplete = false;
+            if (setup_iptables_ex(&new_settings, &rebuild_incomplete) < 0) {
                 LOG("ERROR: iptables rebuild failed; restoring previous rules");
-                (void)setup_iptables(&prev_settings);
+                bool restore_incomplete = true;
+                (void)setup_iptables_ex(&prev_settings, &restore_incomplete);
+                fw_incomplete = true;
                 free_whitelist_entries(wl_entries, wl_count);
                 snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"iptables rebuild failed\"}");
                 pthread_mutex_unlock(&state_lock);
                 return -1;
             }
+            next_fw_incomplete = rebuild_incomplete;
         }
 
         if (has_wl) {
             if (dpi_whitelist_replace((const char* const*)wl_entries, wl_count) < 0) {
-                if (nfqueue_active && fw_changed) {
-                    (void)setup_iptables(&prev_settings);
+                if (nfqueue_active && need_fw_rebuild) {
+                    bool restore_incomplete = true;
+                    if (setup_iptables_ex(&prev_settings, &restore_incomplete) < 0) {
+                        fw_incomplete = true;
+                    } else {
+                        fw_incomplete = restore_incomplete;
+                    }
                 }
                 free_whitelist_entries(wl_entries, wl_count);
                 snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"whitelist update failed\"}");
@@ -658,6 +678,9 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
         }
         free_whitelist_entries(wl_entries, wl_count);
 
+        if (nfqueue_active && need_fw_rebuild) {
+            fw_incomplete = next_fw_incomplete;
+        }
         dpi_bypass_update_settings(&new_settings);
         pthread_mutex_unlock(&state_lock);
 
@@ -835,15 +858,18 @@ static int setup_family_iptables(const char* ipt, bool is_ipv6, const DpiBypassS
     return rc;
 }
 
-static int setup_iptables(const DpiBypassSettings* cfg) {
+static int setup_iptables_ex(const DpiBypassSettings* cfg, bool* out_incomplete) {
+    if (out_incomplete) *out_incomplete = false;
     LOG("=== SETTING UP IPTABLES/IP6TABLES (mangle/connbytes + QUIC) ===");
     clear_iptables();
 
     if (setup_family_iptables("iptables", false, cfg) < 0) {
+        if (out_incomplete) *out_incomplete = true;
         return -1;
     }
     if (setup_family_iptables("ip6tables", true, cfg) < 0) {
         LOG("Warning: ip6tables setup skipped/incomplete; IPv4 rules remain active");
+        if (out_incomplete) *out_incomplete = true;
     }
 
     LOG("=== IPTABLES SETUP COMPLETE ===");

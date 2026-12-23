@@ -37,6 +37,7 @@ import com.enki.netrix.data.DpiSettings
 import com.enki.netrix.data.SettingsRepository
 import com.enki.netrix.native.NfqueueService
 import com.enki.netrix.vpn.BypassVpnService
+import com.enki.netrix.vpn.DomainMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -59,6 +60,7 @@ fun WhitelistScreen(
     var showDialog by remember { mutableStateOf(false) }
     var domainToEdit by remember { mutableStateOf<String?>(null) }
     var domainInput by remember { mutableStateOf("") }
+    var domainError by remember { mutableStateOf<String?>(null) }
     
     LaunchedEffect(Unit) {
         SettingsRepository.settings.collect { loadedSettings ->
@@ -127,6 +129,7 @@ fun WhitelistScreen(
                 AddSiteCard(onClick = {
                     domainToEdit = null
                     domainInput = ""
+                    domainError = null
                     showDialog = true
                 })
             }
@@ -152,6 +155,7 @@ fun WhitelistScreen(
                         onClick = {
                             domainToEdit = domain
                             domainInput = domain
+                            domainError = null
                             showDialog = true
                         },
                         onDelete = {
@@ -168,16 +172,26 @@ fun WhitelistScreen(
         if (showDialog) {
             val dialogTitle = if (domainToEdit == null) stringResource(R.string.whitelist_add_site) else stringResource(R.string.whitelist_edit_site)
             val confirmButtonText = if (domainToEdit == null) stringResource(R.string.whitelist_add) else stringResource(R.string.whitelist_save)
+            val tooLongError = stringResource(R.string.whitelist_entry_too_long, DomainMatcher.MAX_ENTRY_BYTES)
+            val limitReachedError = stringResource(R.string.whitelist_limit_reached, DomainMatcher.MAX_ENTRIES)
             
             AlertDialog(
-                onDismissRequest = { showDialog = false },
+                onDismissRequest = {
+                    domainError = null
+                    showDialog = false
+                },
                 title = { Text(dialogTitle) },
                 text = {
                     Column {
                         OutlinedTextField(
                             value = domainInput,
-                            onValueChange = { domainInput = it },
+                            onValueChange = {
+                                domainInput = it
+                                domainError = null
+                            },
                             label = { Text(stringResource(R.string.whitelist_domain_hint)) },
+                            isError = domainError != null,
+                            supportingText = domainError?.let { msg -> { Text(msg) } },
                             singleLine = true,
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(12.dp)
@@ -193,15 +207,23 @@ fun WhitelistScreen(
                 confirmButton = { 
                     TextButton(onClick = {
                         if (domainInput.isNotBlank()) {
-                            val clean = domainInput.trim()
-                                .replace("https://", "")
-                                .replace("http://", "")
-                                .replace("www.", "")
-                                .trim('/')
+                            val clean = DomainMatcher.normalizeEntry(domainInput)
+                            if (clean.isEmpty()) {
+                                return@TextButton
+                            }
+                            if (!DomainMatcher.isValidEntry(clean)) {
+                                domainError = tooLongError
+                                return@TextButton
+                            }
                             val newSet = settings.whitelist.toMutableSet()
                             if (domainToEdit != null) newSet.remove(domainToEdit)
+                            if (clean !in newSet && newSet.size >= DomainMatcher.MAX_ENTRIES) {
+                                domainError = limitReachedError
+                                return@TextButton
+                            }
                             newSet.add(clean)
                             updateWhitelist(newSet)
+                            domainError = null
                             showDialog = false
                         }
                     }) { 
@@ -209,7 +231,10 @@ fun WhitelistScreen(
                     } 
                 },
                 dismissButton = { 
-                    TextButton(onClick = { showDialog = false }) { 
+                    TextButton(onClick = {
+                        domainError = null
+                        showDialog = false
+                    }) { 
                         Text(stringResource(R.string.whitelist_cancel)) 
                     } 
                 }
