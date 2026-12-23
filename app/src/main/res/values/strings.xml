@@ -73,6 +73,7 @@
     <!-- Settings - DNS & Connection -->
     <string name="dns_doh">Encrypted DNS (DoH)</string>
     <string name="dns_doh_desc">Bypass ISP DNS blocking via HTTPS</string>
+    <string name="dns_doh_vpn_only">VPN mode only (inactive in Root mode)</string>
     <string name="dns_custom">Custom DNS</string>
     <string name="dns_custom_desc">Ad blocking and privacy</string>
     <string name="dns_adguard">AdGuard</string>

@@ -123,12 +123,23 @@ class TcpConnection(
             dstPort = packet.destinationPort
         )
 
-        session.lock.withLock {
+        val synAckAccepted = session.lock.withLock {
             session.seqTracker.initialize(packet.sequenceNumber)
             sessions[key] = session
-            sendTcpPacketLocked(session, Packet.TCP_SYN or Packet.TCP_ACK, mss = MAX_TCP_PAYLOAD)
-            session.serverSeq = (session.serverSeq + 1L) and SEQ_MASK
-            session.state = SessionState.CONNECTING
+            if (sendTcpPacketLocked(session, Packet.TCP_SYN or Packet.TCP_ACK, mss = MAX_TCP_PAYLOAD)) {
+                session.serverSeq = (session.serverSeq + 1L) and SEQ_MASK
+                session.state = SessionState.CONNECTING
+                true
+            } else {
+                sessions.remove(key, session)
+                session.state = SessionState.CLOSED
+                false
+            }
+        }
+
+        if (!synAckAccepted) {
+            LogManager.w("SYN-ACK rejected by TunWriter for $dest")
+            return
         }
 
         executor.submit { connectAndRunSession(session) }
@@ -183,11 +194,6 @@ class TcpConnection(
         }
     }
 
-    /**
-     * Single ordered consumer per TCP session. Guarantees all client->server bytes
-     * (including multi-segment Post-Quantum ClientHellos and split chunks) hit the
-     * upstream socket strictly in sequence order.
-     */
     private fun runWriterLoop(session: TcpSession, socket: Socket) {
         try {
             while (isRunning && session.state != SessionState.CLOSED && !socket.isClosed) {
@@ -266,12 +272,23 @@ class TcpConnection(
         try {
             val input = socket.getInputStream()
             while (isRunning && session.state != SessionState.CLOSED && !socket.isClosed) {
-                val bytesRead = input.read(buffer)
+                val bytesRead = try {
+                    input.read(buffer)
+                } catch (_: SocketTimeoutException) {
+                    // Keep the session open while upload traffic is still flowing.
+                    if (System.currentTimeMillis() - session.lastActivity < READ_TIMEOUT) {
+                        continue
+                    }
+                    sendFin(session)
+                    break
+                }
                 when {
                     bytesRead > 0 -> {
                         bytesIn.addAndGet(bytesRead.toLong())
                         session.lastActivity = System.currentTimeMillis()
-                        sendToClient(session, buffer.copyOf(bytesRead))
+                        if (!sendToClient(session, buffer.copyOf(bytesRead))) {
+                            break
+                        }
                     }
                     bytesRead == -1 -> {
                         LogManager.i("Server Closed Connection: ${session.dstIp.hostAddress}")
@@ -280,8 +297,6 @@ class TcpConnection(
                     }
                 }
             }
-        } catch (_: SocketTimeoutException) {
-            sendFin(session)
         } catch (e: IOException) {
             if (isRunning && session.state != SessionState.CLOSED) {
                 LogManager.e("Data Read Error (${session.dstIp.hostAddress}): ${e.message}")
@@ -344,12 +359,12 @@ class TcpConnection(
         closeSession(key)
     }
 
-    private fun sendToClient(session: TcpSession, data: ByteArray) {
+    private fun sendToClient(session: TcpSession, data: ByteArray): Boolean {
         var offset = 0
-        session.lock.withLock {
-            if (session.state == SessionState.CLOSED) return
-            while (offset < data.size && session.state != SessionState.CLOSED) {
-                val chunkSize = minOf(MAX_TCP_PAYLOAD, data.size - offset)
+        while (offset < data.size && isRunning && session.state != SessionState.CLOSED) {
+            val chunkSize = minOf(MAX_TCP_PAYLOAD, data.size - offset)
+            val bytes = session.lock.withLock {
+                if (session.state == SessionState.CLOSED) return false
                 val packet = PacketBuilder.buildTcpPacket(
                     srcIp = session.dstIp,
                     dstIp = session.srcIp,
@@ -361,14 +376,23 @@ class TcpConnection(
                     windowSize = WINDOW_SIZE,
                     payload = data.copyOfRange(offset, offset + chunkSize)
                 )
-                tunWriter.write(bufferToByteArray(packet))
-                session.serverSeq = (session.serverSeq + chunkSize) and SEQ_MASK
-                offset += chunkSize
+                bufferToByteArray(packet)
             }
+
+            if (!tunWriter.writeBlocking(bytes)) {
+                LogManager.w("TCP segment rejected by TunWriter; closing ${session.dstIp.hostAddress}")
+                return false
+            }
+
+            session.lock.withLock {
+                session.serverSeq = (session.serverSeq + chunkSize) and SEQ_MASK
+            }
+            offset += chunkSize
         }
+        return true
     }
 
-    private fun sendTcpPacketLocked(session: TcpSession, flags: Int, mss: Int? = null) {
+    private fun sendTcpPacketLocked(session: TcpSession, flags: Int, mss: Int? = null): Boolean {
         val packet = PacketBuilder.buildTcpPacket(
             srcIp = session.dstIp,
             dstIp = session.srcIp,
@@ -381,15 +405,35 @@ class TcpConnection(
             payload = ByteArray(0),
             mss = mss
         )
-        tunWriter.write(bufferToByteArray(packet))
+        return tunWriter.write(bufferToByteArray(packet))
     }
 
     private fun sendFin(session: TcpSession) {
+        val finBytes = session.lock.withLock {
+            if (session.state == SessionState.CLOSED || session.serverFinSent) return
+            val packet = PacketBuilder.buildTcpPacket(
+                srcIp = session.dstIp,
+                dstIp = session.srcIp,
+                srcPort = session.dstPort,
+                dstPort = session.srcPort,
+                seqNum = session.serverSeq,
+                ackNum = session.seqTracker.nextExpectedSeq,
+                flags = Packet.TCP_FIN or Packet.TCP_ACK,
+                windowSize = WINDOW_SIZE,
+                payload = ByteArray(0)
+            )
+            bufferToByteArray(packet)
+        }
+
+        if (!tunWriter.writeBlocking(finBytes, 1000L)) {
+            LogManager.w("FIN-ACK rejected by TunWriter for ${session.dstIp.hostAddress}")
+            return
+        }
+
         session.lock.withLock {
             if (session.state == SessionState.CLOSED || session.serverFinSent) return
             session.serverFinSent = true
             session.state = SessionState.FIN_WAIT
-            sendTcpPacketLocked(session, Packet.TCP_FIN or Packet.TCP_ACK)
             session.serverSeq = (session.serverSeq + 1L) and SEQ_MASK
         }
     }

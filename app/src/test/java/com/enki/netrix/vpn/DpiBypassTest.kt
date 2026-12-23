@@ -122,6 +122,32 @@ class DpiBypassTest {
     }
 
     @Test
+    fun httpExtensionMethodPropfindMixesHostAndSplitsInsideValue() {
+        val request = "PROPFIND /dav HTTP/1.1\r\nHost: blocked.example.com\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+        val out = RecordingOutputStream()
+        val settings = DpiSettings(
+            desyncMethod = DesyncMethod.SPLIT,
+            desyncHttp = true,
+            mixHostCase = true,
+            splitDelay = 0L
+        )
+
+        val ok = DpiBypass(settings, sleeper = {}).sendWithBypass(out, request, isHttps = false)
+        assertTrue(ok)
+        assertEquals(2, out.chunks.size)
+        val combinedText = String(out.combined(), Charsets.ISO_8859_1)
+        assertTrue(combinedText.contains("hoSt: blocked.example.com"))
+        assertFalse(String(out.chunks[0], Charsets.ISO_8859_1).contains("blocked.example.com"))
+        assertFalse(String(out.chunks[1], Charsets.ISO_8859_1).contains("blocked.example.com"))
+
+        val nonHttp = "BINARY not-http\r\nHost: blocked.example.com\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+        val nonHttpOut = RecordingOutputStream()
+        assertTrue(DpiBypass(settings, sleeper = {}).sendWithBypass(nonHttpOut, nonHttp, isHttps = false))
+        assertEquals(1, nonHttpOut.chunks.size)
+        assertContentEquals(nonHttp, nonHttpOut.combined())
+    }
+
+    @Test
     fun whitelistedHostSendsDirectlyWithoutDelay() {
         val hello = TlsParserTest.buildClientHello("sub.play.google.com")
         val out = RecordingOutputStream()

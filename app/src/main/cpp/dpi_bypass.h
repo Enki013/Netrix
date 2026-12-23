@@ -60,6 +60,7 @@ int dpi_extract_sni(const uint8_t* data, uint32_t len,
 
 bool dpi_is_whitelisted(const char* hostname);
 void dpi_whitelist_add(const char* hostname);
+int dpi_whitelist_replace(const char* const* hostnames, int count);
 void dpi_whitelist_clear(void);
 
 DpiBypassStats dpi_bypass_get_stats(void);

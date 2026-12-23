@@ -240,7 +240,13 @@ class BypassVpnService : VpnService() {
             
             vpnInput = FileInputStream(vpnInterface!!.fileDescriptor)
             vpnOutput = FileOutputStream(vpnInterface!!.fileDescriptor)
-            tunWriter = TunWriter(vpnOutput!!)
+            tunWriter = TunWriter(vpnOutput!!) { err ->
+                Log.e(TAG, "TUN writer failed, stopping VPN: ${err.message}")
+                Thread({ stopVpn() }, "Netrix-TunFailureStop").apply {
+                    isDaemon = true
+                    start()
+                }
+            }
             
             tcpHandler = TcpConnection(this, tunWriter!!, settings)
             udpHandler = UdpConnection(this, tunWriter!!, settings)

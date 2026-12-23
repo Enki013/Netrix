@@ -41,7 +41,7 @@
 #define LOGE(...) ((void)0)
 #endif
 
-#define MAX_WHITELIST 256
+#define MAX_WHITELIST_ENTRIES 4096
 #define MAX_HOSTNAME_LEN 256
 #define MAX_DESYNC_FLOWS 512
 #define DESYNC_FLOW_TTL_SEC 120
@@ -66,8 +66,9 @@ static struct {
     DpiBypassStats stats;
     pthread_mutex_t lock;
     pthread_mutex_t raw_sock_lock;
-    char whitelist[MAX_WHITELIST][MAX_HOSTNAME_LEN];
+    char** whitelist;
     int whitelist_count;
+    int whitelist_cap;
     int raw_socket;
     int raw_socket6;
     uint32_t packet_mark;
@@ -92,7 +93,9 @@ static struct {
     .stats = {0},
     .lock = PTHREAD_MUTEX_INITIALIZER,
     .raw_sock_lock = PTHREAD_MUTEX_INITIALIZER,
+    .whitelist = NULL,
     .whitelist_count = 0,
+    .whitelist_cap = 0,
     .raw_socket = -1,
     .raw_socket6 = -1,
     .packet_mark = 0,
@@ -912,8 +915,12 @@ static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_t
          pkt->ip_version, GECIT_FAKE_SNI, use_bad_seq ? 64 : ttl,
          ntohl(fake_tcp->seq), fake_len);
 
-    (void)send_packet_for_meta(pkt, fake_pkt, fake_len);
+    int fake_res = send_packet_for_meta(pkt, fake_pkt, fake_len);
     free(fake_pkt);
+    if (fake_res < 0) {
+        LOGE("Fake ClientHello send failed; aborting fake+split");
+        return -1;
+    }
 
     return apply_split_with_injection(pkt, true, cfg, false);
 }
@@ -1027,25 +1034,108 @@ bool dpi_is_whitelisted(const char* hostname) {
     return false;
 }
 
+static void free_whitelist_array(char** list, int count) {
+    if (list == NULL) return;
+    for (int i = 0; i < count; i++) {
+        free(list[i]);
+    }
+    free(list);
+}
+
 void dpi_whitelist_add(const char* hostname) {
     if (hostname == NULL || hostname[0] == '\0') return;
     const char* norm = NULL;
     size_t len = normalize_domain_bounds(hostname, &norm);
     if (len == 0 || len >= MAX_HOSTNAME_LEN) return;
 
+    char* copy = (char*)malloc(len + 1);
+    if (copy == NULL) return;
+    memcpy(copy, norm, len);
+    copy[len] = '\0';
+
     pthread_mutex_lock(&g_bypass.lock);
-    if (g_bypass.whitelist_count < MAX_WHITELIST) {
-        memcpy(g_bypass.whitelist[g_bypass.whitelist_count], norm, len);
-        g_bypass.whitelist[g_bypass.whitelist_count][len] = '\0';
-        g_bypass.whitelist_count++;
+    if (g_bypass.whitelist_count >= MAX_WHITELIST_ENTRIES) {
+        pthread_mutex_unlock(&g_bypass.lock);
+        free(copy);
+        return;
     }
+    if (g_bypass.whitelist_count == g_bypass.whitelist_cap) {
+        int new_cap = g_bypass.whitelist_cap > 0 ? g_bypass.whitelist_cap * 2 : 64;
+        if (new_cap > MAX_WHITELIST_ENTRIES) new_cap = MAX_WHITELIST_ENTRIES;
+        char** resized = (char**)realloc(g_bypass.whitelist, (size_t)new_cap * sizeof(char*));
+        if (resized == NULL) {
+            pthread_mutex_unlock(&g_bypass.lock);
+            free(copy);
+            return;
+        }
+        g_bypass.whitelist = resized;
+        g_bypass.whitelist_cap = new_cap;
+    }
+    g_bypass.whitelist[g_bypass.whitelist_count++] = copy;
     pthread_mutex_unlock(&g_bypass.lock);
+}
+
+int dpi_whitelist_replace(const char* const* hostnames, int count) {
+    if (count < 0 || count > MAX_WHITELIST_ENTRIES) {
+        return -1;
+    }
+    if (count > 0 && hostnames == NULL) {
+        return -1;
+    }
+
+    char** new_list = NULL;
+    int new_count = 0;
+
+    if (count > 0) {
+        new_list = (char**)calloc((size_t)count, sizeof(char*));
+        if (new_list == NULL) {
+            return -1;
+        }
+        for (int i = 0; i < count; i++) {
+            if (hostnames[i] == NULL) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            const char* norm = NULL;
+            size_t len = normalize_domain_bounds(hostnames[i], &norm);
+            if (len == 0) continue;
+            if (len >= MAX_HOSTNAME_LEN) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            char* copy = (char*)malloc(len + 1);
+            if (copy == NULL) {
+                free_whitelist_array(new_list, new_count);
+                return -1;
+            }
+            memcpy(copy, norm, len);
+            copy[len] = '\0';
+            new_list[new_count++] = copy;
+        }
+    }
+
+    pthread_mutex_lock(&g_bypass.lock);
+    char** old_list = g_bypass.whitelist;
+    int old_count = g_bypass.whitelist_count;
+    g_bypass.whitelist = new_list;
+    g_bypass.whitelist_count = new_count;
+    g_bypass.whitelist_cap = count;
+    pthread_mutex_unlock(&g_bypass.lock);
+
+    free_whitelist_array(old_list, old_count);
+    return 0;
 }
 
 void dpi_whitelist_clear(void) {
     pthread_mutex_lock(&g_bypass.lock);
+    char** old_list = g_bypass.whitelist;
+    int old_count = g_bypass.whitelist_count;
+    g_bypass.whitelist = NULL;
     g_bypass.whitelist_count = 0;
+    g_bypass.whitelist_cap = 0;
     pthread_mutex_unlock(&g_bypass.lock);
+
+    free_whitelist_array(old_list, old_count);
 }
 
 DpiBypassStats dpi_bypass_get_stats(void) {

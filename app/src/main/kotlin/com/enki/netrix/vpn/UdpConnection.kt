@@ -9,6 +9,11 @@ import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ThreadFactory
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
 
 class UdpConnection(
@@ -19,16 +24,61 @@ class UdpConnection(
     companion object {
         private const val TIMEOUT = 30000
         private const val DNS_UDP_TIMEOUT = 4000
-        private const val MAX_PACKET_SIZE = 4096
+        private const val MAX_UDP_PACKET_SIZE = 65535
+        private const val MAX_DNS_PACKET_SIZE = 4096
+        private const val DNS_MAX_THREADS = 16
+        private const val DNS_QUEUE_CAPACITY = 128
+        private const val MAX_INFLIGHT_DNS_KEYS = 128
+        private const val MAX_WAITERS_PER_DNS_KEY = 32
+        private const val DNS_HEADER_SIZE = 12
         private const val QUIC_LOG_INTERVAL_MS = 3000L
     }
+
+    private class InFlightDnsKey(
+        val generation: Long,
+        val resolverScope: String,
+        val queryBody: ByteArray
+    ) {
+        private val hash: Int =
+            (generation.hashCode() * 31 + resolverScope.hashCode()) * 31 + queryBody.contentHashCode()
+
+        override fun hashCode(): Int = hash
+        override fun equals(other: Any?): Boolean {
+            return other is InFlightDnsKey &&
+                generation == other.generation &&
+                resolverScope == other.resolverScope &&
+                queryBody.contentEquals(other.queryBody)
+        }
+    }
+
+    private data class PendingDnsWaiter(
+        val srcIp: InetAddress,
+        val dstIp: InetAddress,
+        val srcPort: Int,
+        val dstPort: Int,
+        val txId0: Byte,
+        val txId1: Byte
+    )
 
     @Volatile
     private var settings: DpiSettings = initialSettings
 
+    private val dnsStateLock = Any()
+    private var dnsConfigGeneration = 0L
     private val dnsCache = DnsCache()
+    private val inFlightDns = HashMap<InFlightDnsKey, MutableList<PendingDnsWaiter>>()
     private val sessions = ConcurrentHashMap<String, UdpSession>()
     private val executor: ExecutorService = Executors.newCachedThreadPool()
+    private val dnsExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
+        DNS_MAX_THREADS,
+        DNS_MAX_THREADS,
+        30L,
+        TimeUnit.SECONDS,
+        LinkedBlockingQueue(DNS_QUEUE_CAPACITY),
+        ThreadFactory { runnable ->
+            Thread(runnable, "Netrix-DnsWorker").apply { isDaemon = true }
+        }
+    ).apply { allowCoreThreadTimeOut(true) }
     private val bytesIn = AtomicLong(0)
     private val bytesOut = AtomicLong(0)
     private val lastQuicLogMs = AtomicLong(0L)
@@ -37,13 +87,17 @@ class UdpConnection(
     private var isRunning = true
 
     fun updateSettings(newSettings: DpiSettings) {
-        val prev = settings
-        settings = newSettings
-        if (prev.useDoh != newSettings.useDoh ||
-            prev.customDnsEnabled != newSettings.customDnsEnabled ||
-            prev.customDns != newSettings.customDns
-        ) {
-            dnsCache.clear()
+        synchronized(dnsStateLock) {
+            val prev = settings
+            settings = newSettings
+            if (prev.useDoh != newSettings.useDoh ||
+                prev.customDnsEnabled != newSettings.customDnsEnabled ||
+                prev.customDns != newSettings.customDns
+            ) {
+                dnsConfigGeneration++
+                dnsCache.clear()
+                inFlightDns.clear()
+            }
         }
         LogManager.i("UDP settings updated")
     }
@@ -97,15 +151,64 @@ class UdpConnection(
         }
     }
 
+    private fun effectiveResolverScope(currentSettings: DpiSettings, dstIp: InetAddress): String {
+        return when {
+            currentSettings.useDoh && currentSettings.customDnsEnabled -> "doh:${currentSettings.customDns.trim()}"
+            currentSettings.useDoh -> "doh:default"
+            currentSettings.customDnsEnabled -> "udp:${currentSettings.customDns.trim()}"
+            else -> "udp:${dstIp.hostAddress ?: ""}"
+        }
+    }
+
     private fun handleDnsQuery(packet: Packet, payload: ByteArray) {
+        if (payload.size < DNS_HEADER_SIZE) return
+        val querySnapshot = payload.copyOf()
         val srcIp = packet.sourceAddress
         val dstIp = packet.destinationAddress
         val srcPort = packet.sourcePort
         val dstPort = packet.destinationPort
 
-        val cached = dnsCache.get(payload)
+        val cached: ByteArray?
+        val currentSettings: DpiSettings
+        val inFlightKey: InFlightDnsKey
+        var shouldSubmit = false
+
+        synchronized(dnsStateLock) {
+            if (!isRunning) return
+            val gen = dnsConfigGeneration
+            currentSettings = settings
+            val scope = effectiveResolverScope(currentSettings, dstIp)
+            cached = dnsCache.get(querySnapshot, scope)
+            inFlightKey = InFlightDnsKey(gen, scope, querySnapshot.copyOfRange(2, querySnapshot.size))
+
+            if (cached == null) {
+                val waiter = PendingDnsWaiter(
+                    srcIp = srcIp,
+                    dstIp = dstIp,
+                    srcPort = srcPort,
+                    dstPort = dstPort,
+                    txId0 = querySnapshot[0],
+                    txId1 = querySnapshot[1]
+                )
+                val existing = inFlightDns[inFlightKey]
+                if (existing != null) {
+                    if (existing.size < MAX_WAITERS_PER_DNS_KEY) {
+                        existing.add(waiter)
+                        bytesOut.addAndGet(querySnapshot.size.toLong())
+                    }
+                    return
+                }
+                if (inFlightDns.size >= MAX_INFLIGHT_DNS_KEYS) {
+                    LogManager.w("DNS in-flight limit reached, dropping query")
+                    return
+                }
+                inFlightDns[inFlightKey] = mutableListOf(waiter)
+                shouldSubmit = true
+            }
+        }
+
         if (cached != null) {
-            bytesOut.addAndGet(payload.size.toLong())
+            bytesOut.addAndGet(querySnapshot.size.toLong())
             bytesIn.addAndGet(cached.size.toLong())
             val reply = PacketBuilder.buildUdpPacket(
                 srcIp = dstIp,
@@ -118,38 +221,79 @@ class UdpConnection(
             return
         }
 
-        val currentSettings = settings
-        executor.submit {
-            try {
-                bytesOut.addAndGet(payload.size.toLong())
+        if (!shouldSubmit) return
+        bytesOut.addAndGet(querySnapshot.size.toLong())
+        try {
+            dnsExecutor.execute {
+                resolveAndReplyDns(inFlightKey, querySnapshot, dstIp, dstPort, currentSettings)
+            }
+        } catch (e: RejectedExecutionException) {
+            synchronized(dnsStateLock) {
+                inFlightDns.remove(inFlightKey)
+            }
+            LogManager.w("DNS queue full, dropping query: ${e.message}")
+        }
+    }
 
-                var responseData: ByteArray? = null
-                if (currentSettings.useDoh) {
-                    val endpoints = DohClient.endpointsFor(
-                        customDnsEnabled = currentSettings.customDnsEnabled,
-                        customDns = currentSettings.customDns
-                    )
-                    responseData = DohClient.resolve(vpnService, payload, endpoints)
+    private fun resolveAndReplyDns(
+        key: InFlightDnsKey,
+        query: ByteArray,
+        dstIp: InetAddress,
+        dstPort: Int,
+        currentSettings: DpiSettings
+    ) {
+        var responseData: ByteArray? = null
+        try {
+            if (currentSettings.useDoh) {
+                val endpoints = DohClient.endpointsFor(
+                    customDnsEnabled = currentSettings.customDnsEnabled,
+                    customDns = currentSettings.customDns
+                )
+                val dohResponse = DohClient.resolve(vpnService, query, endpoints)
+                if (dohResponse != null && DnsCache.matchesQueryResponse(query, dohResponse)) {
+                    responseData = dohResponse
                 }
+            }
 
-                if (responseData == null) {
-                    responseData = resolveViaUdpFallback(payload, dstIp, dstPort, currentSettings)
+            if (responseData == null && isRunning) {
+                responseData = resolveViaUdpFallback(query, dstIp, dstPort, currentSettings)
+            }
+        } catch (e: Exception) {
+            LogManager.e("DNS Error: ${e.message}")
+        } finally {
+            val waiters: List<PendingDnsWaiter>
+            val validResponse: ByteArray?
+            synchronized(dnsStateLock) {
+                waiters = inFlightDns.remove(key).orEmpty()
+                val candidate = responseData
+                if (isRunning &&
+                    key.generation == dnsConfigGeneration &&
+                    candidate != null &&
+                    candidate.isNotEmpty() &&
+                    DnsCache.matchesQueryResponse(query, candidate)
+                ) {
+                    dnsCache.put(query, candidate, key.resolverScope)
+                    validResponse = candidate
+                } else {
+                    validResponse = null
                 }
+            }
 
-                if (responseData != null && responseData.isNotEmpty() && isRunning) {
-                    dnsCache.put(payload, responseData)
-                    bytesIn.addAndGet(responseData.size.toLong())
+            if (validResponse != null) {
+                for (waiter in waiters) {
+                    val patched = validResponse.copyOf()
+                    patched[0] = waiter.txId0
+                    patched[1] = waiter.txId1
+                    bytesIn.addAndGet(patched.size.toLong())
                     val reply = PacketBuilder.buildUdpPacket(
-                        srcIp = dstIp,
-                        dstIp = srcIp,
-                        srcPort = dstPort,
-                        dstPort = srcPort,
-                        payload = responseData
+                        srcIp = waiter.dstIp,
+                        dstIp = waiter.srcIp,
+                        srcPort = waiter.dstPort,
+                        dstPort = waiter.srcPort,
+                        payload = patched
                     )
                     tunWriter.write(bufferToByteArray(reply))
                 }
-            } catch (e: Exception) {
-                LogManager.e("DNS Error: ${e.message}")
             }
         }
     }
@@ -160,24 +304,39 @@ class UdpConnection(
         dstPort: Int,
         currentSettings: DpiSettings
     ): ByteArray? {
+        if (query.size < DNS_HEADER_SIZE) return null
         return try {
             DatagramSocket().use { socket ->
                 if (!vpnService.protect(socket)) {
                     return null
                 }
-                socket.soTimeout = DNS_UDP_TIMEOUT
                 val targetIp = if (currentSettings.customDnsEnabled) {
-                    InetAddress.getByName(currentSettings.customDns)
+                    InetAddress.getByName(currentSettings.customDns.trim())
                 } else {
                     originalDnsIp
                 }
+                socket.connect(targetIp, dstPort)
                 LogManager.i("DNS UDP Fallback -> ${targetIp.hostAddress}")
-                socket.send(DatagramPacket(query, query.size, targetIp, dstPort))
+                socket.send(DatagramPacket(query, query.size))
 
-                val buffer = ByteArray(MAX_PACKET_SIZE)
+                val buffer = ByteArray(MAX_DNS_PACKET_SIZE)
                 val receivePacket = DatagramPacket(buffer, buffer.size)
-                socket.receive(receivePacket)
-                buffer.copyOf(receivePacket.length)
+                val deadlineMs = System.currentTimeMillis() + DNS_UDP_TIMEOUT
+                while (isRunning) {
+                    val remainingMs = deadlineMs - System.currentTimeMillis()
+                    if (remainingMs <= 0L) return null
+                    socket.soTimeout = remainingMs.coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
+                    receivePacket.length = buffer.size
+                    socket.receive(receivePacket)
+                    if (receivePacket.address != targetIp || receivePacket.port != dstPort) {
+                        continue
+                    }
+                    val candidate = buffer.copyOf(receivePacket.length)
+                    if (DnsCache.matchesQueryResponse(query, candidate)) {
+                        return candidate
+                    }
+                }
+                null
             }
         } catch (e: Exception) {
             LogManager.w("DNS UDP fallback failed: ${e.message}")
@@ -204,11 +363,12 @@ class UdpConnection(
 
     private fun startResponseListener(session: UdpSession) {
         executor.submit {
-            val buffer = ByteArray(MAX_PACKET_SIZE)
+            val buffer = ByteArray(MAX_UDP_PACKET_SIZE)
             val receivePacket = DatagramPacket(buffer, buffer.size)
 
             while (isRunning && sessions.containsKey(session.key)) {
                 try {
+                    receivePacket.length = buffer.size
                     session.socket.receive(receivePacket)
                     val data = receivePacket.data.copyOf(receivePacket.length)
                     bytesIn.addAndGet(data.size.toLong())
@@ -253,8 +413,13 @@ class UdpConnection(
     fun getStats(): Pair<Long, Long> = bytesIn.get() to bytesOut.get()
 
     fun stop() {
-        isRunning = false
-        dnsCache.clear()
+        synchronized(dnsStateLock) {
+            isRunning = false
+            dnsConfigGeneration++
+            dnsCache.clear()
+            inFlightDns.clear()
+        }
+        dnsExecutor.shutdownNow()
         executor.shutdownNow()
         sessions.keys.toList().forEach { closeSession(it) }
     }

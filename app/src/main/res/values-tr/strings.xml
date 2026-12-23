@@ -73,6 +73,7 @@
     <!-- Settings - DNS & Connection -->
     <string name="dns_doh">Şifreli DNS (DoH)</string>
     <string name="dns_doh_desc">ISS DNS engelini HTTPS üzerinden aş</string>
+    <string name="dns_doh_vpn_only">Yalnızca VPN modunda aktif (Root modunda devre dışı)</string>
     <string name="dns_custom">Özel DNS</string>
     <string name="dns_custom_desc">Reklam engelleme ve gizlilik</string>
     <string name="dns_adguard">AdGuard</string>

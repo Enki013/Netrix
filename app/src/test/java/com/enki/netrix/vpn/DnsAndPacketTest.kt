@@ -26,23 +26,54 @@ class DnsAndPacketTest {
         return out.toByteArray()
     }
 
-    private fun buildDnsResponse(query: ByteArray, ttlSeconds: Int, rcode: Int = 0): ByteArray {
+    private fun buildDnsResponse(
+        query: ByteArray,
+        ttlSeconds: Int,
+        rcode: Int = 0,
+        ednsOptTtl: Long? = null,
+        responseFlags0: Int = 0x81,
+        txIdOverride: Int? = null,
+        answerType: Int = 1
+    ): ByteArray {
         val out = ByteArrayOutputStream()
-        out.write(query[0].toInt() and 0xFF)
-        out.write(query[1].toInt() and 0xFF)
-        out.write(0x81)
+        if (txIdOverride != null) {
+            out.write((txIdOverride ushr 8) and 0xFF)
+            out.write(txIdOverride and 0xFF)
+        } else {
+            out.write(query[0].toInt() and 0xFF)
+            out.write(query[1].toInt() and 0xFF)
+        }
+        out.write(responseFlags0)
         out.write(0x80 or (rcode and 0x0F))
-        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00))
+        val arCount = if (ednsOptTtl != null) 1 else 0
+        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, arCount.toByte()))
         out.write(query, 12, query.size - 12)
         // Pointer to question name at offset 12
         out.write(byteArrayOf(0xC0.toByte(), 0x0C))
-        out.write(byteArrayOf(0x00, 0x01, 0x00, 0x01)) // A IN
+        out.write(byteArrayOf(((answerType ushr 8) and 0xFF).toByte(), (answerType and 0xFF).toByte(), 0x00, 0x01))
         out.write((ttlSeconds ushr 24) and 0xFF)
         out.write((ttlSeconds ushr 16) and 0xFF)
         out.write((ttlSeconds ushr 8) and 0xFF)
         out.write(ttlSeconds and 0xFF)
         out.write(byteArrayOf(0x00, 0x04, 1, 2, 3, 4))
+        if (ednsOptTtl != null) {
+            // EDNS0 OPT pseudo-RR (root name, TYPE=41, UDP payload=1232, TTL=flags, RDLEN=0)
+            out.write(0x00)
+            out.write(byteArrayOf(0x00, 41, 0x04, 0xD0.toByte()))
+            out.write(((ednsOptTtl ushr 24) and 0xFF).toInt())
+            out.write(((ednsOptTtl ushr 16) and 0xFF).toInt())
+            out.write(((ednsOptTtl ushr 8) and 0xFF).toInt())
+            out.write((ednsOptTtl and 0xFF).toInt())
+            out.write(byteArrayOf(0x00, 0x00))
+        }
         return out.toByteArray()
+    }
+
+    private fun readUInt32BE(data: ByteArray, offset: Int): Long {
+        return ((data[offset].toLong() and 0xFF) shl 24) or
+            ((data[offset + 1].toLong() and 0xFF) shl 16) or
+            ((data[offset + 2].toLong() and 0xFF) shl 8) or
+            (data[offset + 3].toLong() and 0xFF)
     }
 
     private fun verifyOnesComplementZero(data: ByteArray, offset: Int, length: Int, initialSum: Long = 0L): Int {
@@ -64,20 +95,65 @@ class DnsAndPacketTest {
         val cache = DnsCache(clockMs = { now })
 
         val q1 = buildDnsQuery(0x1234)
-        val okResp = buildDnsResponse(q1, ttlSeconds = 45, rcode = 0)
+        val ednsFlags = 0x00008000L // DO bit set in OPT TTL field
+        val okResp = buildDnsResponse(q1, ttlSeconds = 45, rcode = 0, ednsOptTtl = ednsFlags)
         cache.put(q1, okResp)
 
         val q2 = buildDnsQuery(0xABCD)
+        now += 20_000L
         val hit = assertNotNull(cache.get(q2))
         assertEquals(0xAB.toByte(), hit[0])
         assertEquals(0xCD.toByte(), hit[1])
 
-        now += 46_000L
+        // Answer TTL offset: header(12) + question(q1.size - 12) + ptr(2) + type(2) + class(2)
+        val answerTtlOffset = q1.size + 6
+        assertEquals(25L, readUInt32BE(hit, answerTtlOffset))
+        // EDNS0 OPT TTL offset: answerTtlOffset + ttl(4) + rdlen(2) + rdata(4) + root(1) + type(2) + class(2)
+        val optTtlOffset = answerTtlOffset + 15
+        assertEquals(ednsFlags, readUInt32BE(hit, optTtlOffset))
+
+        now += 26_000L
         assertNull(cache.get(q2))
 
         val servFail = buildDnsResponse(q1, ttlSeconds = 120, rcode = 2)
         cache.put(q1, servFail)
         assertNull(cache.get(q2))
+    }
+
+    @Test
+    fun dnsCacheSkipsZeroTtlDoesNotClampLowTtlAndIsolatesResolverScope() {
+        var now = 2_000_000L
+        val cache = DnsCache(clockMs = { now })
+
+        val qZero = buildDnsQuery(0x0001, "zero.example.com")
+        cache.put(qZero, buildDnsResponse(qZero, ttlSeconds = 0), resolverScope = "doh:default")
+        assertNull(cache.get(qZero, resolverScope = "doh:default"))
+
+        val qLow = buildDnsQuery(0x0002, "short.example.com")
+        cache.put(qLow, buildDnsResponse(qLow, ttlSeconds = 1), resolverScope = "doh:default")
+        assertNull(cache.get(qLow, resolverScope = "udp:1.1.1.1"))
+        now += 500L
+        val hit = assertNotNull(cache.get(qLow, resolverScope = "doh:default"))
+        assertEquals(1L, readUInt32BE(hit, qLow.size + 6))
+        now += 600L
+        assertNull(cache.get(qLow, resolverScope = "doh:default"))
+    }
+
+    @Test
+    fun dnsMatchesQueryResponseValidatesTxIdFlagsAndQuestion() {
+        val qLower = buildDnsQuery(0x2244, "example.com")
+        val qMixed = buildDnsQuery(0x2244, "ExAmPlE.CoM")
+        val validResp = buildDnsResponse(qMixed, ttlSeconds = 60)
+
+        assertEquals(true, DnsCache.matchesQueryResponse(qLower, validResp))
+        assertEquals(false, DnsCache.matchesQueryResponse(qLower, buildDnsResponse(qLower, 60, txIdOverride = 0x2245)))
+        assertEquals(false, DnsCache.matchesQueryResponse(qLower, buildDnsResponse(qLower, 60, responseFlags0 = 0x01)))
+
+        val otherDomainResp = buildDnsResponse(buildDnsQuery(0x2244, "evil.com"), ttlSeconds = 60)
+        assertEquals(false, DnsCache.matchesQueryResponse(qLower, otherDomainResp))
+
+        val aaaaQuery = buildDnsQuery(0x2244, "example.com").also { it[it.size - 3] = 28 }
+        assertEquals(false, DnsCache.matchesQueryResponse(aaaaQuery, validResp))
     }
 
     @Test

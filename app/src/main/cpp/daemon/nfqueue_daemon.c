@@ -53,7 +53,9 @@ static void handle_client(int client_fd);
 static void* nfqueue_thread_func(void* arg);
 static int parse_and_execute_command(const char* cmd, char* response, size_t resp_size);
 static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings);
-static bool parse_whitelist_from_command(const char* cmd);
+static int parse_whitelist_entries(const char* cmd, bool* out_present,
+                                   char*** out_entries, int* out_count);
+static void free_whitelist_entries(char** entries, int count);
 static void cleanup(void);
 static void write_pid_file(void);
 static int setup_iptables(const DpiBypassSettings* cfg);
@@ -350,42 +352,109 @@ static const char* find_json_value(const char* json, const char* key) {
     return p;
 }
 
-static bool parse_whitelist_from_command(const char* cmd) {
-    const char* val = find_json_value(cmd, "\"whitelist\"");
-    if (!val || *val != '[') return false;
+#define MAX_WHITELIST_ENTRIES 4096
+#define MAX_WHITELIST_LEN 256
 
-    dpi_whitelist_clear();
+static void free_whitelist_entries(char** entries, int count) {
+    if (!entries) return;
+    for (int i = 0; i < count; i++) {
+        free(entries[i]);
+    }
+    free(entries);
+}
+
+static int parse_whitelist_entries(const char* cmd, bool* out_present,
+                                   char*** out_entries, int* out_count) {
+    *out_present = false;
+    *out_entries = NULL;
+    *out_count = 0;
+
+    const char* val = find_json_value(cmd, "\"whitelist\"");
+    if (!val) return 0;
+
+    *out_present = true;
+    if (*val != '[') return -1;
+
+    char** entries = NULL;
+    int count = 0;
+    int cap = 0;
     const char* p = val + 1;
-    int added = 0;
+    bool closed = false;
 
     while (*p) {
         while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
-        if (*p == ']') break;
-        if (*p != '"') break;
+        if (*p == ']') {
+            closed = true;
+            break;
+        }
+        if (*p != '"') {
+            free_whitelist_entries(entries, count);
+            return -1;
+        }
         p++;
 
-        char domain[256];
+        char domain[MAX_WHITELIST_LEN];
         size_t len = 0;
-        while (*p && *p != '"') {
-            if (*p == '\\' && p[1] != '\0') {
+        bool str_closed = false;
+        while (*p) {
+            if (*p == '"') {
+                str_closed = true;
                 p++;
+                break;
             }
-            if (len < sizeof(domain) - 1) {
-                domain[len++] = *p;
+            if (*p == '\\') {
+                p++;
+                if (*p == '\0') {
+                    free_whitelist_entries(entries, count);
+                    return -1;
+                }
             }
-            p++;
+            if (len >= sizeof(domain) - 1) {
+                free_whitelist_entries(entries, count);
+                return -1;
+            }
+            domain[len++] = *p++;
+        }
+        if (!str_closed) {
+            free_whitelist_entries(entries, count);
+            return -1;
         }
         domain[len] = '\0';
-        if (*p == '"') p++;
 
         if (len > 0) {
-            dpi_whitelist_add(domain);
-            added++;
+            if (count >= MAX_WHITELIST_ENTRIES) {
+                free_whitelist_entries(entries, count);
+                return -1;
+            }
+            if (count == cap) {
+                int new_cap = cap > 0 ? cap * 2 : 64;
+                if (new_cap > MAX_WHITELIST_ENTRIES) new_cap = MAX_WHITELIST_ENTRIES;
+                char** resized = (char**)realloc(entries, (size_t)new_cap * sizeof(char*));
+                if (!resized) {
+                    free_whitelist_entries(entries, count);
+                    return -1;
+                }
+                entries = resized;
+                cap = new_cap;
+            }
+            entries[count] = (char*)malloc(len + 1);
+            if (!entries[count]) {
+                free_whitelist_entries(entries, count);
+                return -1;
+            }
+            memcpy(entries[count], domain, len + 1);
+            count++;
         }
     }
 
-    LOG("Whitelist synchronized: %d entries", added);
-    return true;
+    if (!closed) {
+        free_whitelist_entries(entries, count);
+        return -1;
+    }
+
+    *out_entries = entries;
+    *out_count = count;
+    return 0;
 }
 
 static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings) {
@@ -438,8 +507,6 @@ static void parse_settings_from_command(const char* cmd, DpiBypassSettings* sett
         if (strncmp(val, "true", 4) == 0) settings->block_quic = true;
         else if (strncmp(val, "false", 5) == 0) settings->block_quic = false;
     }
-
-    (void)parse_whitelist_from_command(cmd);
 }
 
 static int parse_and_execute_command(const char* cmd, char* response, size_t resp_size) {
@@ -455,6 +522,27 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
         DpiBypassSettings settings;
         memcpy(&settings, dpi_bypass_get_settings(), sizeof(settings));
         parse_settings_from_command(cmd, &settings);
+
+        bool has_wl = false;
+        char** wl_entries = NULL;
+        int wl_count = 0;
+        if (parse_whitelist_entries(cmd, &has_wl, &wl_entries, &wl_count) < 0) {
+            snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"invalid or oversized whitelist\"}");
+            pthread_mutex_unlock(&state_lock);
+            return -1;
+        }
+
+        if (has_wl && dpi_whitelist_replace((const char* const*)wl_entries, wl_count) < 0) {
+            free_whitelist_entries(wl_entries, wl_count);
+            snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"whitelist update failed\"}");
+            pthread_mutex_unlock(&state_lock);
+            return -1;
+        }
+        if (has_wl) {
+            LOG("Whitelist synchronized: %d entries", wl_count);
+        }
+        free_whitelist_entries(wl_entries, wl_count);
+
         dpi_bypass_update_settings(&settings);
 
         if (setup_iptables(&settings) < 0) {
@@ -525,22 +613,74 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
 
     } else if (strstr(cmd, "\"cmd\":\"settings\"") || strstr(cmd, "\"cmd\": \"settings\"")) {
         pthread_mutex_lock(&state_lock);
-        DpiBypassSettings settings;
-        memcpy(&settings, dpi_bypass_get_settings(), sizeof(settings));
-        parse_settings_from_command(cmd, &settings);
-        dpi_bypass_update_settings(&settings);
+        DpiBypassSettings prev_settings;
+        DpiBypassSettings new_settings;
+        memcpy(&prev_settings, dpi_bypass_get_settings(), sizeof(prev_settings));
+        memcpy(&new_settings, &prev_settings, sizeof(new_settings));
+        parse_settings_from_command(cmd, &new_settings);
 
-        if (nfqueue_active) {
-            (void)setup_iptables(&settings);
+        bool has_wl = false;
+        char** wl_entries = NULL;
+        int wl_count = 0;
+        if (parse_whitelist_entries(cmd, &has_wl, &wl_entries, &wl_count) < 0) {
+            snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"invalid or oversized whitelist\"}");
+            pthread_mutex_unlock(&state_lock);
+            return -1;
         }
+
+        bool fw_changed =
+            new_settings.desync_https != prev_settings.desync_https ||
+            new_settings.desync_http != prev_settings.desync_http ||
+            new_settings.block_quic != prev_settings.block_quic;
+
+        if (nfqueue_active && fw_changed) {
+            if (setup_iptables(&new_settings) < 0) {
+                LOG("ERROR: iptables rebuild failed; restoring previous rules");
+                (void)setup_iptables(&prev_settings);
+                free_whitelist_entries(wl_entries, wl_count);
+                snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"iptables rebuild failed\"}");
+                pthread_mutex_unlock(&state_lock);
+                return -1;
+            }
+        }
+
+        if (has_wl) {
+            if (dpi_whitelist_replace((const char* const*)wl_entries, wl_count) < 0) {
+                if (nfqueue_active && fw_changed) {
+                    (void)setup_iptables(&prev_settings);
+                }
+                free_whitelist_entries(wl_entries, wl_count);
+                snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"whitelist update failed\"}");
+                pthread_mutex_unlock(&state_lock);
+                return -1;
+            }
+            LOG("Whitelist synchronized: %d entries", wl_count);
+        }
+        free_whitelist_entries(wl_entries, wl_count);
+
+        dpi_bypass_update_settings(&new_settings);
         pthread_mutex_unlock(&state_lock);
 
         LOG("Settings updated (method=%d, https=%d, http=%d, quic=%d)",
-            settings.method, settings.desync_https, settings.desync_http, settings.block_quic);
+            new_settings.method, new_settings.desync_https, new_settings.desync_http, new_settings.block_quic);
         snprintf(response, resp_size, "{\"status\":\"ok\"}");
 
     } else if (strstr(cmd, "\"cmd\":\"whitelist\"") || strstr(cmd, "\"cmd\": \"whitelist\"")) {
-        (void)parse_whitelist_from_command(cmd);
+        bool has_wl = false;
+        char** wl_entries = NULL;
+        int wl_count = 0;
+        if (parse_whitelist_entries(cmd, &has_wl, &wl_entries, &wl_count) < 0 || !has_wl) {
+            free_whitelist_entries(wl_entries, wl_count);
+            snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"invalid or oversized whitelist\"}");
+            return -1;
+        }
+        int rc = dpi_whitelist_replace((const char* const*)wl_entries, wl_count);
+        free_whitelist_entries(wl_entries, wl_count);
+        if (rc < 0) {
+            snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"whitelist update failed\"}");
+            return -1;
+        }
+        LOG("Whitelist synchronized: %d entries", wl_count);
         snprintf(response, resp_size, "{\"status\":\"ok\"}");
 
     } else if (strstr(cmd, "\"cmd\":\"ping\"") || strstr(cmd, "\"cmd\": \"ping\"")) {
