@@ -29,10 +29,8 @@ class BypassVpnService : VpnService() {
         private const val TAG = "Netrix"
         private const val NOTIFICATION_ID = 1
         private const val CHANNEL_ID = "netrix_channel"
-        // Keep the userspace VPN tunnel conservative. 1280 is the IPv6 minimum
-        // MTU and avoids path-MTU black holes/oversized TLS records on mobile
-        // networks while the TCP proxy is fragmenting/desyncing traffic.
-        private const val MTU = 1280
+        // Match MAX_TCP_PAYLOAD (1400) + IP (20) + TCP (20) = 1440 <= 1500 MTU.
+        private const val MTU = 1500
         
         // Intent Actions
         const val ACTION_STOP = "STOP"
@@ -84,6 +82,7 @@ class BypassVpnService : VpnService() {
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnInput: FileInputStream? = null
     private var vpnOutput: FileOutputStream? = null
+    private var tunWriter: TunWriter? = null
     
     private var tcpHandler: TcpConnection? = null
     private var udpHandler: UdpConnection? = null
@@ -107,16 +106,19 @@ class BypassVpnService : VpnService() {
                 bufferSize = prefs.getInt("buffer_size", 32768),
                 tcpFastOpen = prefs.getBoolean("tcp_fast_open", false),
                 enableTcpNodelay = prefs.getBoolean("tcp_nodelay", true),
-                desyncMethod = DesyncMethod.fromVpnPreference(prefs.getString("desync_method", "SPLIT")),
+                desyncMethod = DesyncMethod.fromVpnPreference(
+                    prefs.getString("desync_method", DesyncMethod.TLS_RECORD_SPLIT.name)
+                ),
                 desyncHttp = prefs.getBoolean("desync_http", true),
                 desyncHttps = prefs.getBoolean("desync_https", DpiSettings.DEFAULT_DESYNC_HTTPS),
                 firstPacketSize = prefs.getInt("first_packet_size", 2),
-                splitDelay = prefs.getLong("split_delay", 50L),
+                splitDelay = prefs.getLong("split_delay", 10L),
                 mixHostCase = prefs.getBoolean("mix_host_case", true),
                 splitCount = prefs.getInt("split_count", 4),
                 fakeHex = prefs.getString("fake_hex", "474554202f20485454502f312e300d0a0d0a") ?: "474554202f20485454502f312e300d0a0d0a",
                 fakeCount = prefs.getInt("fake_count", 1),
-                fakeTtl = prefs.getInt("fake_ttl", 8),
+                fakeTtl = prefs.getInt("fake_ttl", 4),
+                useDoh = prefs.getBoolean("use_doh", true),
                 customDnsEnabled = prefs.getBoolean("dns_enabled", false),
                 customDns = prefs.getString("dns1", "94.140.14.14") ?: "94.140.14.14",
                 customDns2 = prefs.getString("dns2", "94.140.15.15") ?: "94.140.15.15",
@@ -185,6 +187,15 @@ class BypassVpnService : VpnService() {
                 .addAddress("10.8.0.2", 32)
                 .addRoute("0.0.0.0", 0)
                 .setBlocking(true)
+
+            // Route IPv6 into the tunnel as well so dual-stack traffic cannot bypass
+            // Netrix; IPv6 packets receive ICMPv6 Unreachable replies for fast IPv4 fallback.
+            runCatching {
+                builder.addAddress("fd00:10:8::2", 128)
+                builder.addRoute("::", 0)
+            }.onFailure {
+                Log.w(TAG, "IPv6 tunnel capture unavailable: ${it.message}")
+            }
             
             builder.setConfigureIntent(
                 PendingIntent.getActivity(
@@ -202,7 +213,7 @@ class BypassVpnService : VpnService() {
                     builder.addDnsServer(settings.customDns2)
                 }
             } else {
-                builder.addDnsServer("8.8.8.8")
+                builder.addDnsServer("1.1.1.1")
             }
             
             // Mark as non-metered connection (Android Q+)
@@ -210,10 +221,7 @@ class BypassVpnService : VpnService() {
                 builder.setMetered(false)
             }
             
-            // Exclude our own app and compatibility-sensitive background apps
-            // from the normal VpnService tunnel. This avoids collateral TLS
-            // breakage in Play Services/Cronet/social/media apps while keeping
-            // browser traffic on the VPN path.
+            // Exclude our own app and core system/store packages from the tunnel.
             (DpiSettings.DEFAULT_DISALLOWED_VPN_PACKAGES + packageName).forEach { packageToExclude ->
                 try {
                     builder.addDisallowedApplication(packageToExclude)
@@ -232,9 +240,10 @@ class BypassVpnService : VpnService() {
             
             vpnInput = FileInputStream(vpnInterface!!.fileDescriptor)
             vpnOutput = FileOutputStream(vpnInterface!!.fileDescriptor)
+            tunWriter = TunWriter(vpnOutput!!)
             
-            tcpHandler = TcpConnection(this, vpnOutput!!, settings)
-            udpHandler = UdpConnection(this, vpnOutput!!, settings)
+            tcpHandler = TcpConnection(this, tunWriter!!, settings)
+            udpHandler = UdpConnection(this, tunWriter!!, settings)
             
             running = true
             _isRunning.value = true
@@ -249,7 +258,7 @@ class BypassVpnService : VpnService() {
     }
     
     private fun runVpnLoop() {
-        val buffer = ByteBuffer.allocate(MTU)
+        val buffer = ByteBuffer.allocate(32768)
         val input = vpnInput ?: return
         
         while (running) {
@@ -258,10 +267,12 @@ class BypassVpnService : VpnService() {
                 val length = input.read(buffer.array())
                 if (length > 0) {
                     buffer.limit(length)
-                    processPacket(buffer)
+                    processPacket(buffer, length)
                     packetsIn++
                     updateStatsThrottled()
-                } else if (length < 0) {
+                } else if (length == 0) {
+                    Thread.sleep(5)
+                } else {
                     break
                 }
             } catch (e: Exception) {
@@ -271,18 +282,28 @@ class BypassVpnService : VpnService() {
         }
     }
     
-    private fun processPacket(buffer: ByteBuffer) {
+    private fun processPacket(buffer: ByteBuffer, length: Int) {
         try {
-            val packet = Packet(buffer)
-            if (packet.version != 4) return
-            when (packet.protocol) {
-                Packet.PROTOCOL_TCP -> {
-                    tcpHandler?.processPacket(packet)
-                    packetsOut++
+            val raw = buffer.array()
+            val version = (raw[0].toInt() ushr 4) and 0x0F
+            when (version) {
+                4 -> {
+                    val packet = Packet(buffer)
+                    when (packet.protocol) {
+                        Packet.PROTOCOL_TCP -> {
+                            tcpHandler?.processPacket(packet)
+                            packetsOut++
+                        }
+                        Packet.PROTOCOL_UDP -> {
+                            udpHandler?.processPacket(packet)
+                            packetsOut++
+                        }
+                    }
                 }
-                Packet.PROTOCOL_UDP -> {
-                    udpHandler?.processPacket(packet)
-                    packetsOut++
+                6 -> {
+                    PacketBuilder.buildIpv6Unreachable(raw, length)?.let { icmpv6 ->
+                        tunWriter?.write(icmpv6)
+                    }
                 }
             }
         } catch (e: Exception) {
@@ -326,6 +347,7 @@ class BypassVpnService : VpnService() {
         _isRunning.value = false
         tcpHandler?.stop()
         udpHandler?.stop()
+        tunWriter?.stop()
         // Close resources - nothing to do if error occurs
         runCatching {
             vpnInput?.close()
@@ -334,6 +356,7 @@ class BypassVpnService : VpnService() {
         }
         vpnInput = null
         vpnOutput = null
+        tunWriter = null
         vpnInterface = null
         tcpHandler = null
         udpHandler = null

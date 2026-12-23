@@ -42,6 +42,7 @@ object DaemonController {
     // State
     private val initialized = AtomicBoolean(false)
     private val daemonRunning = AtomicBoolean(false)
+    @Volatile private var binaryUpdated = false
 
     /**
      * Check if daemon is available (binary exists and root access)
@@ -100,28 +101,34 @@ object DaemonController {
 
         // Step 2: Extract daemon binary
         Log.i(TAG, "[DEBUG] Step 2: Extracting daemon binary...")
+        binaryUpdated = false
         if (!extractDaemon(context)) {
             Log.e(TAG, "[DEBUG] FAILED: Could not extract daemon binary")
             return@withContext false
         }
-        Log.i(TAG, "[DEBUG] Daemon binary extracted")
+        Log.i(TAG, "[DEBUG] Daemon binary extracted (updated=$binaryUpdated)")
 
         // Step 3: Check if daemon already running
         Log.i(TAG, "[DEBUG] Step 3: Checking if daemon already running...")
         val alreadyRunning = isDaemonRunning()
         Log.i(TAG, "[DEBUG] Daemon already running: $alreadyRunning")
 
-        // Step 4: Start daemon if not running
-        if (!alreadyRunning) {
+        // Step 4: Restart daemon if not running or binary changed after upgrade
+        if (alreadyRunning && binaryUpdated) {
+            Log.i(TAG, "[DEBUG] Step 4a: Daemon binary updated, stopping stale process...")
+            stopDaemon()
+            delay(200)
+        }
+        if (!alreadyRunning || binaryUpdated) {
             Log.i(TAG, "[DEBUG] Step 4: Starting daemon process...")
             if (!startDaemon()) {
                 Log.e(TAG, "[DEBUG] FAILED: Could not start daemon process")
                 return@withContext false
             }
             Log.i(TAG, "[DEBUG] Daemon process started, waiting 1 second...")
-            delay(1000) // Wait longer for daemon to be ready
+            delay(1000)
         } else {
-            Log.i(TAG, "[DEBUG] Step 4: Skipped (daemon already running)")
+            Log.i(TAG, "[DEBUG] Step 4: Skipped (daemon already running current binary)")
         }
 
         // Step 5: Test connection with ping
@@ -212,8 +219,18 @@ object DaemonController {
 
     private fun copyDaemonFromFile(source: File): Boolean {
         return try {
-            // Copy to temp location first
             val tempPath = "/data/local/tmp/${DAEMON_NAME}.tmp"
+
+            val cmpResult = RootHelper.executeAsRoot(
+                "test -f $DAEMON_PATH && cmp -s ${source.absolutePath} $DAEMON_PATH && echo 'same' || echo 'diff'"
+            )
+            binaryUpdated = !cmpResult.output.contains("same")
+
+            if (!binaryUpdated) {
+                RootHelper.executeAsRoot("chmod 755 $DAEMON_PATH && chown root:root $DAEMON_PATH")
+                Log.i(TAG, "Daemon binary already up to date")
+                return true
+            }
 
             val result = RootHelper.executeAsRoot(
                 "cp ${source.absolutePath} $tempPath && " +
@@ -223,7 +240,7 @@ object DaemonController {
             )
 
             if (result.success) {
-                Log.i(TAG, "Daemon copied successfully")
+                Log.i(TAG, "Daemon copied successfully (updated)")
                 true
             } else {
                 Log.e(TAG, "Failed to copy daemon: ${result.error}")
@@ -403,7 +420,8 @@ object DaemonController {
             DaemonStatus(
                 running = json.optBoolean("running", false),
                 packetsTotal = json.optLong("packets", 0),
-                packetsBypassed = json.optLong("bypassed", 0)
+                packetsBypassed = json.optLong("bypassed", 0),
+                packetsDropped = json.optLong("dropped", 0)
             )
         } catch (e: Exception) {
             DaemonStatus(running = false)
@@ -438,15 +456,14 @@ object DaemonController {
     private fun sendCommandOnce(command: String): String {
         Log.d(TAG, "[DEBUG] sendCommandOnce: $command")
 
-        // /data/local/tmp filesystem sockets are blocked for normal app/shell UIDs
-        // by SELinux on current Android emulator images, even when chmod 666.
-        // Execute nc through su so the root daemon and client share a permitted context.
+        // Use the daemon binary's built-in Unix socket client mode through root su.
+        // This avoids toybox/busybox nc flag incompatibilities (e.g. nc -U -q 1) on Android/Samsung.
         val quotedCommand = shellQuote(command)
-        val ncResult = RootHelper.executeAsRoot("printf %s $quotedCommand | nc -U -q 1 $SOCKET_PATH")
-        if (ncResult.success && ncResult.output.isNotBlank()) {
-            return ncResult.output.trim()
+        val ipcResult = RootHelper.executeAsRoot("printf %s $quotedCommand | $DAEMON_PATH --cmd-stdin")
+        if (ipcResult.success && ipcResult.output.isNotBlank()) {
+            return ipcResult.output.trim()
         }
-        Log.w(TAG, "[DEBUG] root nc command failed: success=${ncResult.success}, output=${ncResult.output}, error=${ncResult.error}")
+        Log.w(TAG, "[DEBUG] daemon --cmd-stdin failed: success=${ipcResult.success}, output=${ipcResult.output}, error=${ipcResult.error}")
 
         // Fallback for devices/ROMs that allow app access to the socket directly.
         return try {
@@ -490,16 +507,39 @@ object DaemonController {
 data class NfqueueSettings(
     val method: String = "SPLIT",
     val firstPacketSize: Int = 2,
-    val splitDelay: Int = 50,
+    val splitDelay: Int = 0,
     val splitCount: Int = 4,
     val desyncHttps: Boolean = DpiSettings.DEFAULT_DESYNC_HTTPS,
     val desyncHttp: Boolean = true,
     val mixHostCase: Boolean = true,
     val blockQuic: Boolean = true,
-    val fakeTtl: Int = 8
+    val fakeTtl: Int = 4,
+    val whitelist: Set<String> = emptySet()
 ) {
     fun toJson(): String {
-        return """{"method":"$method","first_packet_size":$firstPacketSize,"split_delay":$splitDelay,"split_count":$splitCount,"desync_https":$desyncHttps,"desync_http":$desyncHttp,"mix_host_case":$mixHostCase,"block_quic":$blockQuic,"fake_ttl":$fakeTtl}"""
+        val escapedMethod = escapeJson(method)
+        val whitelistJson = whitelist
+            .map { it.trim().trimEnd('.') }
+            .filter { it.isNotEmpty() }
+            .sorted()
+            .joinToString(separator = ",", prefix = "[", postfix = "]") { "\"${escapeJson(it)}\"" }
+
+        return """{"method":"$escapedMethod","first_packet_size":$firstPacketSize,"split_delay":$splitDelay,"split_count":$splitCount,"desync_https":$desyncHttps,"desync_http":$desyncHttp,"mix_host_case":$mixHostCase,"block_quic":$blockQuic,"fake_ttl":$fakeTtl,"whitelist":$whitelistJson}"""
+    }
+
+    private fun escapeJson(value: String): String {
+        val sb = StringBuilder(value.length)
+        for (ch in value) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> if (ch >= ' ') sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 }
 
@@ -509,6 +549,7 @@ data class NfqueueSettings(
 data class DaemonStatus(
     val running: Boolean = false,
     val packetsTotal: Long = 0,
-    val packetsBypassed: Long = 0
+    val packetsBypassed: Long = 0,
+    val packetsDropped: Long = 0
 )
 

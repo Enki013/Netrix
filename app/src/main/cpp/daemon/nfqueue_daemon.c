@@ -1,16 +1,15 @@
 /**
  * nfqueue_daemon.c
  *
- * Standalone NFQUEUE daemon for Android.
- * Runs as root to bypass SELinux restrictions.
- * Communicates with the app via Unix socket.
- *
- * Usage: su -c /data/local/tmp/nfqueue_daemon
+ * Standalone dual-stack NFQUEUE daemon for Android.
+ * Runs as root to bypass SELinux restrictions and includes a built-in Unix socket
+ * client (--cmd / --cmd-stdin) so the app does not depend on toybox/busybox nc flags.
  */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <ctype.h>
 #include <unistd.h>
 #include <signal.h>
 #include <pthread.h>
@@ -20,17 +19,16 @@
 #include <errno.h>
 #include <fcntl.h>
 
-// Include NFQUEUE handler
 #include "../nfqueue_handler.h"
 #include "../dpi_bypass.h"
 
 #define SOCKET_PATH "/data/local/tmp/netrix.sock"
 #define PID_FILE "/data/local/tmp/netrix.pid"
 #define LOG_FILE "/data/local/tmp/netrix.log"
-#define BUFFER_SIZE 4096
+#define CMD_BUFFER_SIZE 65536
+#define RESP_BUFFER_SIZE 4096
 #define MAX_CLIENTS 5
 
-// Logging
 static FILE* log_file = NULL;
 
 #define LOG(fmt, ...) do { \
@@ -41,68 +39,129 @@ static FILE* log_file = NULL;
     fprintf(stderr, "[DAEMON] " fmt "\n", ##__VA_ARGS__); \
 } while(0)
 
-// Global state
 static volatile int running = 1;
 static volatile int nfqueue_active = 0;
 static int server_socket = -1;
 static pthread_t nfqueue_thread;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_packet_count = 0;
 
-// Forward declarations
 static void signal_handler(int sig);
+static int run_client_mode(const char* payload, size_t payload_len);
 static int setup_server_socket(void);
 static void handle_client(int client_fd);
 static void* nfqueue_thread_func(void* arg);
 static int parse_and_execute_command(const char* cmd, char* response, size_t resp_size);
+static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings);
+static bool parse_whitelist_from_command(const char* cmd);
 static void cleanup(void);
 static void write_pid_file(void);
-static int setup_iptables(void);
+static int setup_iptables(const DpiBypassSettings* cfg);
 static int clear_iptables(void);
-static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings);
 
-/**
- * Main entry point
- */
+static int send_all(int fd, const char* data, size_t len) {
+    size_t sent_total = 0;
+    while (sent_total < len) {
+        ssize_t n = send(fd, data + sent_total, len - sent_total, 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1;
+        sent_total += (size_t)n;
+    }
+    return 0;
+}
+
+static int run_client_mode(const char* payload, size_t payload_len) {
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (sock < 0) {
+        fprintf(stderr, "socket error: %s\n", strerror(errno));
+        return 1;
+    }
+
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    strncpy(addr.sun_path, SOCKET_PATH, sizeof(addr.sun_path) - 1);
+
+    if (connect(sock, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        fprintf(stderr, "connect error: %s\n", strerror(errno));
+        close(sock);
+        return 1;
+    }
+
+    if (payload_len > 0 && send_all(sock, payload, payload_len) < 0) {
+        fprintf(stderr, "send error: %s\n", strerror(errno));
+        close(sock);
+        return 1;
+    }
+    (void)shutdown(sock, SHUT_WR);
+
+    char buf[1024];
+    ssize_t n;
+    size_t total_out = 0;
+    while ((n = recv(sock, buf, sizeof(buf), 0)) > 0) {
+        if (fwrite(buf, 1, (size_t)n, stdout) != (size_t)n) break;
+        total_out += (size_t)n;
+    }
+    fflush(stdout);
+    close(sock);
+    return total_out > 0 ? 0 : 1;
+}
+
 int main(int argc, char* argv[]) {
-    // Daemonize if requested
+    // Built-in Unix socket client mode (replaces unreliable toybox nc -U -q 1)
+    if (argc >= 3 && strcmp(argv[1], "--cmd") == 0) {
+        return run_client_mode(argv[2], strlen(argv[2]));
+    }
+    if (argc >= 2 && strcmp(argv[1], "--cmd-stdin") == 0) {
+        char* input = (char*)malloc(CMD_BUFFER_SIZE);
+        if (!input) return 1;
+        size_t total = 0;
+        while (total < CMD_BUFFER_SIZE - 1) {
+            size_t n = fread(input + total, 1, CMD_BUFFER_SIZE - 1 - total, stdin);
+            if (n == 0) break;
+            total += n;
+        }
+        input[total] = '\0';
+        int rc = run_client_mode(input, total);
+        free(input);
+        return rc;
+    }
+
     if (argc > 1 && strcmp(argv[1], "-d") == 0) {
         if (fork() != 0) {
-            exit(0);  // Parent exits
+            exit(0);
         }
         setsid();
     }
 
-    // Open log file
     log_file = fopen(LOG_FILE, "a");
     if (!log_file) {
         log_file = stderr;
     }
 
-    LOG("Starting NFQUEUE daemon...");
-
-    // Write PID file
+    LOG("Starting dual-stack NFQUEUE daemon...");
     write_pid_file();
 
-    // Setup signal handlers
     signal(SIGINT, signal_handler);
     signal(SIGTERM, signal_handler);
     signal(SIGPIPE, SIG_IGN);
 
-    // Initialize DPI bypass with defaults
     DpiBypassSettings settings = {
         .method = BYPASS_SPLIT,
         .first_packet_size = 2,
-        .split_delay_ms = 50,
+        .split_delay_ms = 0,
         .split_count = 4,
         .desync_https = true,
         .desync_http = true,
         .mix_host_case = true,
         .block_quic = true,
-        .fake_ttl = 8
+        .fake_ttl = 4
     };
     dpi_bypass_init(&settings);
 
-    // Setup server socket
     server_socket = setup_server_socket();
     if (server_socket < 0) {
         LOG("Failed to setup server socket");
@@ -112,7 +171,6 @@ int main(int argc, char* argv[]) {
 
     LOG("Daemon started, listening on %s", SOCKET_PATH);
 
-    // Main loop - accept client connections
     while (running) {
         struct sockaddr_un client_addr;
         socklen_t client_len = sizeof(client_addr);
@@ -125,10 +183,8 @@ int main(int argc, char* argv[]) {
             continue;
         }
 
-        LOG("Client connected");
         handle_client(client_fd);
         close(client_fd);
-        LOG("Client disconnected");
     }
 
     cleanup();
@@ -137,18 +193,12 @@ int main(int argc, char* argv[]) {
     if (log_file && log_file != stderr) {
         fclose(log_file);
     }
-
     return 0;
 }
 
-/**
- * Signal handler
- */
 static void signal_handler(int sig) {
     LOG("Received signal %d", sig);
     running = 0;
-
-    // Close server socket to unblock accept()
     if (server_socket >= 0) {
         shutdown(server_socket, SHUT_RDWR);
         close(server_socket);
@@ -156,11 +206,7 @@ static void signal_handler(int sig) {
     }
 }
 
-/**
- * Setup Unix domain socket server
- */
 static int setup_server_socket(void) {
-    // Remove old socket file
     unlink(SOCKET_PATH);
 
     int sock = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -180,8 +226,7 @@ static int setup_server_socket(void) {
         return -1;
     }
 
-    // Restrict socket to root clients. The Android app talks to it through
-    // Magisk su + nc, because SELinux blocks normal app/shell UIDs here.
+    // Restrict socket to root; app talks via `su` running `$DAEMON_PATH --cmd-stdin`.
     chmod(SOCKET_PATH, 0600);
 
     if (listen(sock, MAX_CLIENTS) < 0) {
@@ -189,143 +234,216 @@ static int setup_server_socket(void) {
         close(sock);
         return -1;
     }
-
     return sock;
 }
 
-/**
- * Handle client connection
- */
-static void handle_client(int client_fd) {
-    char buffer[BUFFER_SIZE];
-    char response[BUFFER_SIZE];
+static bool has_complete_json_object(const char* buf, size_t len) {
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    bool started = false;
 
-    while (running) {
-        memset(buffer, 0, sizeof(buffer));
-
-        ssize_t len = recv(client_fd, buffer, sizeof(buffer) - 1, 0);
-        if (len <= 0) {
-            if (len < 0 && errno == EINTR) continue;
-            break;  // Client disconnected
+    for (size_t i = 0; i < len; i++) {
+        char c = buf[i];
+        if (in_string) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                in_string = false;
+            }
+            continue;
         }
-
-        buffer[len] = '\0';
-        LOG("Received: %s", buffer);
-
-        // Parse and execute command
-        memset(response, 0, sizeof(response));
-        parse_and_execute_command(buffer, response, sizeof(response));
-
-        // Send response
-        if (response[0]) {
-            send(client_fd, response, strlen(response), 0);
+        if (c == '"') {
+            in_string = true;
+        } else if (c == '{') {
+            depth++;
+            started = true;
+        } else if (c == '}') {
+            if (depth > 0) depth--;
+            if (started && depth == 0) return true;
         }
     }
+    return false;
 }
 
-// Simple packet counter callback for debugging
-static uint64_t g_packet_count = 0;
+static void handle_client(int client_fd) {
+    char* buffer = (char*)malloc(CMD_BUFFER_SIZE);
+    char response[RESP_BUFFER_SIZE];
+    if (!buffer) return;
+
+    size_t total = 0;
+    while (running && total < CMD_BUFFER_SIZE - 1) {
+        ssize_t len = recv(client_fd, buffer + total, CMD_BUFFER_SIZE - 1 - total, 0);
+        if (len < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (len == 0) break;
+        total += (size_t)len;
+        buffer[total] = '\0';
+        if (has_complete_json_object(buffer, total)) {
+            break;
+        }
+    }
+
+    if (total > 0) {
+        buffer[total] = '\0';
+        LOG("Received command (%zu bytes)", total);
+        memset(response, 0, sizeof(response));
+        parse_and_execute_command(buffer, response, sizeof(response));
+        if (response[0]) {
+            (void)send_all(client_fd, response, strlen(response));
+        }
+    }
+
+    free(buffer);
+}
 
 static NfqueueVerdict debug_packet_callback(NfqueuePacket* packet, void* user_data) {
     g_packet_count++;
-
-    if (g_packet_count <= 5 || g_packet_count % 100 == 0) {
-        LOG("[PACKET #%llu] dst=%d.%d.%d.%d:%d proto=%d len=%u",
+    if (g_packet_count <= 5 || g_packet_count % 200 == 0) {
+        LOG("[PACKET #%llu] v%u proto=%u dst_port=%u mark=0x%x outdev=%u len=%u",
             (unsigned long long)g_packet_count,
-            (packet->dst_ip) & 0xFF,
-            (packet->dst_ip >> 8) & 0xFF,
-            (packet->dst_ip >> 16) & 0xFF,
-            (packet->dst_ip >> 24) & 0xFF,
-            packet->dst_port,
+            packet->ip_version,
             packet->protocol,
+            packet->dst_port,
+            packet->mark,
+            packet->outdev,
             packet->payload_len);
     }
-
-    // Call the real bypass function
     return dpi_bypass_process_packet(packet, user_data);
 }
 
-/**
- * NFQUEUE processing thread
- */
 static void* nfqueue_thread_func(void* arg) {
     (void)arg;
-
     LOG("=== NFQUEUE THREAD STARTED ===");
 
-    // Initialize raw socket for packet injection
-    LOG("Initializing raw socket...");
     if (dpi_raw_socket_init() < 0) {
-        LOG("!!! CRITICAL: Failed to initialize raw socket !!!");
-        LOG("Bypass will NOT work - packets will be dropped!");
+        LOG("CRITICAL: Failed to initialize raw socket; bypass will fallback to ACCEPT");
     } else {
-        LOG("Raw socket initialized OK");
+        LOG("Raw sockets initialized OK");
     }
 
-    // Set callback with debug wrapper
-    LOG("Setting packet callback...");
     nfqueue_set_callback(debug_packet_callback, NULL);
-
-    LOG("Starting NFQUEUE packet loop (blocking)...");
-
-    // Start processing (blocking)
     int result = nfqueue_start();
-
     LOG("=== NFQUEUE THREAD STOPPED: result=%d, packets=%llu ===",
         result, (unsigned long long)g_packet_count);
 
-    // Cleanup raw socket
     dpi_raw_socket_cleanup();
 
     pthread_mutex_lock(&state_lock);
     nfqueue_active = 0;
     pthread_mutex_unlock(&state_lock);
-
     return NULL;
 }
 
-static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings) {
-    if (strstr(cmd, "\"method\":\"SPLIT_REVERSE\"")) settings->method = BYPASS_SPLIT_REVERSE;
-    else if (strstr(cmd, "\"method\":\"DISORDER_REVERSE\"")) settings->method = BYPASS_DISORDER_REVERSE;
-    else if (strstr(cmd, "\"method\":\"DISORDER\"")) settings->method = BYPASS_DISORDER;
-    else if (strstr(cmd, "\"method\":\"GECIT_FAKE\"")) settings->method = BYPASS_GECIT_FAKE;
-    else if (strstr(cmd, "\"method\":\"SPLIT\"")) settings->method = BYPASS_SPLIT;
-
-    char* ptr;
-    if ((ptr = strstr(cmd, "\"first_packet_size\":")) != NULL) {
-        int value = atoi(ptr + 20);
-        if (value > 0 && value <= 64) settings->first_packet_size = value;
-    }
-    if ((ptr = strstr(cmd, "\"split_delay\":")) != NULL) {
-        int value = atoi(ptr + 14);
-        if (value >= 0 && value <= 10000) settings->split_delay_ms = value;
-    }
-    if ((ptr = strstr(cmd, "\"split_count\":")) != NULL) {
-        int value = atoi(ptr + 14);
-        if (value > 0 && value <= 32) settings->split_count = value;
-    }
-    if (strstr(cmd, "\"desync_https\":true")) settings->desync_https = true;
-    if (strstr(cmd, "\"desync_https\":false")) settings->desync_https = false;
-    if (strstr(cmd, "\"desync_http\":true")) settings->desync_http = true;
-    if (strstr(cmd, "\"desync_http\":false")) settings->desync_http = false;
-    if (strstr(cmd, "\"mix_host_case\":true")) settings->mix_host_case = true;
-    if (strstr(cmd, "\"mix_host_case\":false")) settings->mix_host_case = false;
-    if (strstr(cmd, "\"block_quic\":true")) settings->block_quic = true;
-    if (strstr(cmd, "\"block_quic\":false")) settings->block_quic = false;
-    if ((ptr = strstr(cmd, "\"fake_ttl\":")) != NULL) {
-        int value = atoi(ptr + 11);
-        if (value > 0 && value <= 64) settings->fake_ttl = (uint8_t)value;
-    }
+static const char* find_json_value(const char* json, const char* key) {
+    const char* p = strstr(json, key);
+    if (!p) return NULL;
+    p += strlen(key);
+    while (*p && isspace((unsigned char)*p)) p++;
+    if (*p != ':') return NULL;
+    p++;
+    while (*p && isspace((unsigned char)*p)) p++;
+    return p;
 }
 
-/**
- * Parse JSON command and execute
- * Simple JSON parser for our protocol
- */
+static bool parse_whitelist_from_command(const char* cmd) {
+    const char* val = find_json_value(cmd, "\"whitelist\"");
+    if (!val || *val != '[') return false;
+
+    dpi_whitelist_clear();
+    const char* p = val + 1;
+    int added = 0;
+
+    while (*p) {
+        while (*p && (isspace((unsigned char)*p) || *p == ',')) p++;
+        if (*p == ']') break;
+        if (*p != '"') break;
+        p++;
+
+        char domain[256];
+        size_t len = 0;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1] != '\0') {
+                p++;
+            }
+            if (len < sizeof(domain) - 1) {
+                domain[len++] = *p;
+            }
+            p++;
+        }
+        domain[len] = '\0';
+        if (*p == '"') p++;
+
+        if (len > 0) {
+            dpi_whitelist_add(domain);
+            added++;
+        }
+    }
+
+    LOG("Whitelist synchronized: %d entries", added);
+    return true;
+}
+
+static void parse_settings_from_command(const char* cmd, DpiBypassSettings* settings) {
+    const char* val;
+
+    if (strstr(cmd, "\"method\":\"SPLIT_REVERSE\"") || strstr(cmd, "\"method\": \"SPLIT_REVERSE\"")) {
+        settings->method = BYPASS_SPLIT_REVERSE;
+    } else if (strstr(cmd, "\"method\":\"DISORDER_REVERSE\"") || strstr(cmd, "\"method\": \"DISORDER_REVERSE\"")) {
+        settings->method = BYPASS_DISORDER_REVERSE;
+    } else if (strstr(cmd, "\"method\":\"DISORDER\"") || strstr(cmd, "\"method\": \"DISORDER\"")) {
+        settings->method = BYPASS_DISORDER;
+    } else if (strstr(cmd, "\"method\":\"GECIT_FAKE\"") || strstr(cmd, "\"method\": \"GECIT_FAKE\"")) {
+        settings->method = BYPASS_GECIT_FAKE;
+    } else if (strstr(cmd, "\"method\":\"FAKE\"") || strstr(cmd, "\"method\": \"FAKE\"")) {
+        settings->method = BYPASS_FAKE;
+    } else if (strstr(cmd, "\"method\":\"SPLIT\"") || strstr(cmd, "\"method\": \"SPLIT\"")) {
+        settings->method = BYPASS_SPLIT;
+    }
+
+    if ((val = find_json_value(cmd, "\"first_packet_size\"")) != NULL) {
+        int v = atoi(val);
+        if (v > 0 && v <= 64) settings->first_packet_size = (uint16_t)v;
+    }
+    if ((val = find_json_value(cmd, "\"split_delay\"")) != NULL) {
+        int v = atoi(val);
+        if (v >= 0 && v <= 10000) settings->split_delay_ms = (uint32_t)v;
+    }
+    if ((val = find_json_value(cmd, "\"split_count\"")) != NULL) {
+        int v = atoi(val);
+        if (v > 0 && v <= 32) settings->split_count = (uint8_t)v;
+    }
+    if ((val = find_json_value(cmd, "\"fake_ttl\"")) != NULL) {
+        int v = atoi(val);
+        if (v > 0 && v <= 64) settings->fake_ttl = (uint8_t)v;
+    }
+
+    if ((val = find_json_value(cmd, "\"desync_https\"")) != NULL) {
+        if (strncmp(val, "true", 4) == 0) settings->desync_https = true;
+        else if (strncmp(val, "false", 5) == 0) settings->desync_https = false;
+    }
+    if ((val = find_json_value(cmd, "\"desync_http\"")) != NULL) {
+        if (strncmp(val, "true", 4) == 0) settings->desync_http = true;
+        else if (strncmp(val, "false", 5) == 0) settings->desync_http = false;
+    }
+    if ((val = find_json_value(cmd, "\"mix_host_case\"")) != NULL) {
+        if (strncmp(val, "true", 4) == 0) settings->mix_host_case = true;
+        else if (strncmp(val, "false", 5) == 0) settings->mix_host_case = false;
+    }
+    if ((val = find_json_value(cmd, "\"block_quic\"")) != NULL) {
+        if (strncmp(val, "true", 4) == 0) settings->block_quic = true;
+        else if (strncmp(val, "false", 5) == 0) settings->block_quic = false;
+    }
+
+    (void)parse_whitelist_from_command(cmd);
+}
+
 static int parse_and_execute_command(const char* cmd, char* response, size_t resp_size) {
-    // Find command type
     if (strstr(cmd, "\"cmd\":\"start\"") || strstr(cmd, "\"cmd\": \"start\"")) {
-        // START command
         pthread_mutex_lock(&state_lock);
 
         if (nfqueue_active) {
@@ -334,37 +452,29 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
             return 0;
         }
 
-        // Apply settings bundled with the START command before iptables/NFQUEUE
-        // starts, so first-run root mode matches the UI configuration.
         DpiBypassSettings settings;
-        DpiBypassSettings* current = dpi_bypass_get_settings();
-        memcpy(&settings, current, sizeof(settings));
+        memcpy(&settings, dpi_bypass_get_settings(), sizeof(settings));
         parse_settings_from_command(cmd, &settings);
         dpi_bypass_update_settings(&settings);
 
-        // Setup iptables
-        if (setup_iptables() < 0) {
+        if (setup_iptables(&settings) < 0) {
             snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"iptables setup failed\"}");
             pthread_mutex_unlock(&state_lock);
             return -1;
         }
 
-        // Initialize NFQUEUE
         LOG("Initializing NFQUEUE (queue=0)...");
-        int nfq_result = nfqueue_init(0);
-        if (nfq_result < 0) {
-            LOG("!!! NFQUEUE INIT FAILED: %s !!!", nfqueue_get_error());
+        if (nfqueue_init(0) < 0) {
+            LOG("NFQUEUE INIT FAILED: %s", nfqueue_get_error());
             snprintf(response, resp_size, "{\"status\":\"error\",\"message\":\"%s\"}", nfqueue_get_error());
             clear_iptables();
             pthread_mutex_unlock(&state_lock);
             return -1;
         }
-        LOG("NFQUEUE initialized OK");
 
         nfqueue_active = 1;
         pthread_mutex_unlock(&state_lock);
 
-        // Start NFQUEUE thread
         if (pthread_create(&nfqueue_thread, NULL, nfqueue_thread_func, NULL) != 0) {
             nfqueue_cleanup();
             clear_iptables();
@@ -379,23 +489,18 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
         snprintf(response, resp_size, "{\"status\":\"ok\",\"running\":true}");
 
     } else if (strstr(cmd, "\"cmd\":\"stop\"") || strstr(cmd, "\"cmd\": \"stop\"")) {
-        // STOP command
         pthread_mutex_lock(&state_lock);
-
         if (!nfqueue_active) {
+            clear_iptables();
             snprintf(response, resp_size, "{\"status\":\"ok\",\"message\":\"not running\"}");
             pthread_mutex_unlock(&state_lock);
             return 0;
         }
-
         pthread_mutex_unlock(&state_lock);
 
-        // Stop NFQUEUE
         nfqueue_stop();
         pthread_join(nfqueue_thread, NULL);
         nfqueue_cleanup();
-
-        // Clear iptables
         clear_iptables();
 
         pthread_mutex_lock(&state_lock);
@@ -406,36 +511,42 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
         snprintf(response, resp_size, "{\"status\":\"ok\",\"running\":false}");
 
     } else if (strstr(cmd, "\"cmd\":\"status\"") || strstr(cmd, "\"cmd\": \"status\"")) {
-        // STATUS command
         pthread_mutex_lock(&state_lock);
         int is_running = nfqueue_active;
         pthread_mutex_unlock(&state_lock);
 
         DpiBypassStats stats = dpi_bypass_get_stats();
         snprintf(response, resp_size,
-                "{\"status\":\"ok\",\"running\":%s,\"packets\":%llu,\"bypassed\":%llu}",
-                is_running ? "true" : "false",
-                (unsigned long long)stats.packets_total,
-                (unsigned long long)stats.packets_bypassed);
+                 "{\"status\":\"ok\",\"running\":%s,\"packets\":%llu,\"bypassed\":%llu,\"dropped\":%llu}",
+                 is_running ? "true" : "false",
+                 (unsigned long long)stats.packets_total,
+                 (unsigned long long)stats.packets_bypassed,
+                 (unsigned long long)stats.packets_dropped);
 
     } else if (strstr(cmd, "\"cmd\":\"settings\"") || strstr(cmd, "\"cmd\": \"settings\"")) {
-        // UPDATE SETTINGS command
-        // Parse settings from JSON-ish command payload
+        pthread_mutex_lock(&state_lock);
         DpiBypassSettings settings;
-        DpiBypassSettings* current = dpi_bypass_get_settings();
-        memcpy(&settings, current, sizeof(settings));
+        memcpy(&settings, dpi_bypass_get_settings(), sizeof(settings));
         parse_settings_from_command(cmd, &settings);
-
         dpi_bypass_update_settings(&settings);
-        LOG("Settings updated");
+
+        if (nfqueue_active) {
+            (void)setup_iptables(&settings);
+        }
+        pthread_mutex_unlock(&state_lock);
+
+        LOG("Settings updated (method=%d, https=%d, http=%d, quic=%d)",
+            settings.method, settings.desync_https, settings.desync_http, settings.block_quic);
+        snprintf(response, resp_size, "{\"status\":\"ok\"}");
+
+    } else if (strstr(cmd, "\"cmd\":\"whitelist\"") || strstr(cmd, "\"cmd\": \"whitelist\"")) {
+        (void)parse_whitelist_from_command(cmd);
         snprintf(response, resp_size, "{\"status\":\"ok\"}");
 
     } else if (strstr(cmd, "\"cmd\":\"ping\"") || strstr(cmd, "\"cmd\": \"ping\"")) {
-        // PING command (keepalive)
         snprintf(response, resp_size, "{\"status\":\"ok\",\"pong\":true}");
 
     } else if (strstr(cmd, "\"cmd\":\"exit\"") || strstr(cmd, "\"cmd\": \"exit\"")) {
-        // EXIT command - shutdown daemon
         LOG("Exit command received");
         running = 0;
         snprintf(response, resp_size, "{\"status\":\"ok\",\"exiting\":true}");
@@ -448,90 +559,174 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
     return 0;
 }
 
-// Root-owned raw-socket packets are accepted before NFQUEUE to avoid
-// re-capturing daemon-injected fragments. Do not use SO_MARK for this on
-// Android: arbitrary marks participate in Android's fwmark routing and can
-// make raw sendto() fail with ENETUNREACH.
+static bool has_iptables_tool(const char* ipt) {
+    char cmd[128];
+    snprintf(cmd, sizeof(cmd), "command -v %s >/dev/null 2>&1", ipt);
+    return system(cmd) == 0;
+}
 
-/**
- * Setup iptables rules
- */
-static int setup_iptables(void) {
-    LOG("=== SETTING UP IPTABLES ===");
+static void clear_family_chains(const char* ipt) {
+    char cmd[256];
+    for (int i = 0; i < 5; i++) {
+        snprintf(cmd, sizeof(cmd), "%s -t mangle -D OUTPUT -j NETRIX_OUT 2>/dev/null", ipt);
+        if (system(cmd) != 0) break;
+    }
+    snprintf(cmd, sizeof(cmd), "%s -t mangle -F NETRIX_OUT 2>/dev/null", ipt);
+    (void)system(cmd);
+    snprintf(cmd, sizeof(cmd), "%s -t mangle -X NETRIX_OUT 2>/dev/null", ipt);
+    (void)system(cmd);
 
-    // Clear existing rules first
-    clear_iptables();
+    for (int i = 0; i < 5; i++) {
+        snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
+        if (system(cmd) != 0) break;
+    }
+    snprintf(cmd, sizeof(cmd), "%s -t filter -F NETRIX_QUIC 2>/dev/null", ipt);
+    (void)system(cmd);
+    snprintf(cmd, sizeof(cmd), "%s -t filter -X NETRIX_QUIC 2>/dev/null", ipt);
+    (void)system(cmd);
+}
 
-    // Check if iptables is available
-    int check = system("which iptables > /dev/null 2>&1");
-    if (check != 0) {
-        LOG("!!! ERROR: iptables not found in PATH !!!");
+static int add_nfqueue_port_rule(const char* ipt, int port) {
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd),
+             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "-m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:8 "
+             "-j NFQUEUE --queue-num 0 --queue-bypass 2>&1",
+             ipt, port);
+    if (system(cmd) == 0) {
+        return 0;
+    }
+
+    LOG("connbytes unavailable for %s port %d; falling back to plain NFQUEUE", ipt, port);
+    snprintf(cmd, sizeof(cmd),
+             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "-j NFQUEUE --queue-num 0 --queue-bypass 2>&1",
+             ipt, port);
+    if (system(cmd) == 0) {
+        return 0;
+    }
+
+    snprintf(cmd, sizeof(cmd),
+             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "-j NFQUEUE --queue-num 0 2>&1",
+             ipt, port);
+    return system(cmd) == 0 ? 0 : -1;
+}
+
+static int setup_family_iptables(const char* ipt, bool is_ipv6, const DpiBypassSettings* cfg) {
+    if (!has_iptables_tool(ipt)) {
+        LOG("%s not found in PATH", ipt);
         return -1;
     }
-    LOG("iptables found OK");
 
-    // IMPORTANT: First rule - ACCEPT root-owned packets from this daemon's
-    // raw socket injection path. This prevents feedback loops without using
-    // SO_MARK, which breaks Android routing for arbitrary marks.
-    int ret0 = system("iptables -I OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>&1");
-    LOG("Root owner bypass rule result: %d", ret0);
-    if (ret0 != 0) {
-        LOG("Warning: Could not add root owner bypass rule (raw injections may loop)");
+    char cmd[512];
+
+    // Setup mangle/NETRIX_OUT for TCP handshake/first packets only
+    snprintf(cmd, sizeof(cmd),
+             "%s -t mangle -N NETRIX_OUT 2>/dev/null || %s -t mangle -F NETRIX_OUT",
+             ipt, ipt);
+    if (system(cmd) != 0) {
+        LOG("Failed to create/flush %s mangle/NETRIX_OUT", ipt);
+        return -1;
     }
 
-    // Add NFQUEUE rules for HTTPS and HTTP (after daemon bypass exception)
-    LOG("Adding NFQUEUE rule for port 443...");
-    int ret1 = system("iptables -A OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 --queue-bypass 2>&1");
-    LOG("Port 443 rule result: %d", ret1);
+    // Bypass root-owned daemon raw sockets to prevent feedback loops
+    snprintf(cmd, sizeof(cmd),
+             "%s -t mangle -A NETRIX_OUT -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
+    (void)system(cmd);
 
-    LOG("Adding NFQUEUE rule for port 80...");
-    int ret2 = system("iptables -A OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 --queue-bypass 2>&1");
-    LOG("Port 80 rule result: %d", ret2);
-
-    if (ret1 != 0 || ret2 != 0) {
-        LOG("!!! ERROR: iptables NFQUEUE rules failed: %d, %d !!!", ret1, ret2);
-        // Try without --queue-bypass
-        LOG("Trying without --queue-bypass...");
-        ret1 = system("iptables -A OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 2>&1");
-        ret2 = system("iptables -A OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 2>&1");
-        LOG("Retry results: %d, %d", ret1, ret2);
-
-        if (ret1 != 0 || ret2 != 0) {
-            LOG("!!! CRITICAL: Cannot setup iptables rules !!!");
-            return -1;
-        }
+    int rc = 0;
+    if (cfg->desync_https && add_nfqueue_port_rule(ipt, 443) != 0) {
+        LOG("Failed to add %s HTTPS NFQUEUE rule", ipt);
+        rc = -1;
+    }
+    if (cfg->desync_http && add_nfqueue_port_rule(ipt, 80) != 0) {
+        LOG("Failed to add %s HTTP NFQUEUE rule", ipt);
+        rc = -1;
     }
 
-    // Verify rules
-    LOG("Verifying iptables rules...");
-    system("iptables -L OUTPUT -n -v 2>&1 | head -10");
-
-    LOG("=== IPTABLES SETUP COMPLETE (root-owner bypass active) ===");
-    return 0;
-}
-
-/**
- * Clear iptables rules
- */
-static int clear_iptables(void) {
-    LOG("Clearing iptables...");
-
-    // Remove NFQUEUE/bypass rules (run multiple times to clear all)
     for (int i = 0; i < 5; i++) {
-        system("iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null");
-        system("iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null");
-        system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 2>/dev/null");
-        system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
-        system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 2>/dev/null");
-        system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
+        snprintf(cmd, sizeof(cmd), "%s -t mangle -D OUTPUT -j NETRIX_OUT 2>/dev/null", ipt);
+        if (system(cmd) != 0) break;
+    }
+    snprintf(cmd, sizeof(cmd), "%s -t mangle -I OUTPUT 1 -j NETRIX_OUT 2>&1", ipt);
+    if (system(cmd) != 0) {
+        LOG("Failed to attach %s mangle/NETRIX_OUT to OUTPUT", ipt);
+        rc = -1;
     }
 
+    // Setup filter/NETRIX_QUIC for UDP/443 rejection when block_quic is enabled
+    if (cfg->block_quic) {
+        snprintf(cmd, sizeof(cmd),
+                 "%s -t filter -N NETRIX_QUIC 2>/dev/null || %s -t filter -F NETRIX_QUIC",
+                 ipt, ipt);
+        if (system(cmd) == 0) {
+            snprintf(cmd, sizeof(cmd),
+                     "%s -t filter -A NETRIX_QUIC -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
+            (void)system(cmd);
+
+            snprintf(cmd, sizeof(cmd),
+                     "%s -t filter -A NETRIX_QUIC -p udp --dport 443 -j REJECT --reject-with %s 2>&1",
+                     ipt, is_ipv6 ? "icmp6-port-unreachable" : "icmp-port-unreachable");
+            if (system(cmd) != 0) {
+                snprintf(cmd, sizeof(cmd),
+                         "%s -t filter -A NETRIX_QUIC -p udp --dport 443 -j DROP 2>&1", ipt);
+                (void)system(cmd);
+            }
+
+            for (int i = 0; i < 5; i++) {
+                snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
+                if (system(cmd) != 0) break;
+            }
+            snprintf(cmd, sizeof(cmd), "%s -t filter -I OUTPUT 1 -j NETRIX_QUIC 2>&1", ipt);
+            (void)system(cmd);
+        }
+    } else {
+        for (int i = 0; i < 5; i++) {
+            snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
+            if (system(cmd) != 0) break;
+        }
+        snprintf(cmd, sizeof(cmd), "%s -t filter -F NETRIX_QUIC 2>/dev/null", ipt);
+        (void)system(cmd);
+        snprintf(cmd, sizeof(cmd), "%s -t filter -X NETRIX_QUIC 2>/dev/null", ipt);
+        (void)system(cmd);
+    }
+
+    return rc;
+}
+
+static int setup_iptables(const DpiBypassSettings* cfg) {
+    LOG("=== SETTING UP IPTABLES/IP6TABLES (mangle/connbytes + QUIC) ===");
+    clear_iptables();
+
+    if (setup_family_iptables("iptables", false, cfg) < 0) {
+        return -1;
+    }
+    if (setup_family_iptables("ip6tables", true, cfg) < 0) {
+        LOG("Warning: ip6tables setup skipped/incomplete; IPv4 rules remain active");
+    }
+
+    LOG("=== IPTABLES SETUP COMPLETE ===");
     return 0;
 }
 
-/**
- * Write PID file
- */
+static int clear_iptables(void) {
+    LOG("Clearing iptables/ip6tables...");
+    clear_family_chains("iptables");
+    clear_family_chains("ip6tables");
+
+    // Remove legacy OUTPUT rules written by older Netrix releases
+    for (int i = 0; i < 5; i++) {
+        (void)system("iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null");
+        (void)system("iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
+    }
+    return 0;
+}
+
 static void write_pid_file(void) {
     FILE* f = fopen(PID_FILE, "w");
     if (f) {
@@ -540,13 +735,8 @@ static void write_pid_file(void) {
     }
 }
 
-/**
- * Cleanup resources
- */
 static void cleanup(void) {
     LOG("Cleaning up...");
-
-    // Stop NFQUEUE if running
     pthread_mutex_lock(&state_lock);
     if (nfqueue_active) {
         pthread_mutex_unlock(&state_lock);
@@ -557,17 +747,12 @@ static void cleanup(void) {
         pthread_mutex_unlock(&state_lock);
     }
 
-    // Clear iptables
     clear_iptables();
 
-    // Close server socket
     if (server_socket >= 0) {
         close(server_socket);
         server_socket = -1;
     }
-
-    // Remove socket and PID files
     unlink(SOCKET_PATH);
     unlink(PID_FILE);
 }
-
