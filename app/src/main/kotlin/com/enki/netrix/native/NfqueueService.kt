@@ -28,6 +28,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -109,7 +111,9 @@ class NfqueueService : Service() {
     }
     
     private val stateLock = Any()
+    private val lifecycleMutex = Mutex()
     private var sessionGeneration = 0L
+    private var lastStartId = -1
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var statusJob: Job? = null
     private var reloadJob: Job? = null
@@ -120,16 +124,19 @@ class NfqueueService : Service() {
     }
     
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        synchronized(stateLock) {
+            lastStartId = startId
+        }
         return when (intent?.action) {
             ACTION_START -> {
                 serviceScope.launch {
-                    startNfqueue()
+                    startNfqueue(startId)
                 }
                 START_STICKY
             }
             ACTION_STOP -> {
                 serviceScope.launch {
-                    stopNfqueue()
+                    stopNfqueue(startId)
                 }
                 START_NOT_STICKY
             }
@@ -170,10 +177,10 @@ class NfqueueService : Service() {
         super.onDestroy()
     }
     
-    private suspend fun startNfqueue() {
+    private suspend fun startNfqueue(startId: Int) = lifecycleMutex.withLock {
         if (_isRunning.value) {
             Log.w(TAG, "[DEBUG] NFQUEUE already running, skipping")
-            return
+            return@withLock
         }
 
         // Root NFQUEUE and Android VpnService modes are mutually exclusive.
@@ -203,8 +210,9 @@ class NfqueueService : Service() {
             updateNotification(getString(R.string.root_no_access))
             delay(2000)
             _isRunning.value = false
-            stopSelf()
-            return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return@withLock
         }
         
         // Initialize daemon
@@ -230,8 +238,9 @@ class NfqueueService : Service() {
             updateNotification(getString(R.string.root_error_prefix, errorMsg))
             _isRunning.value = false
             delay(3000)
-            stopSelf()
-            return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return@withLock
         }
         
         // Convert settings to daemon format
@@ -268,8 +277,9 @@ class NfqueueService : Service() {
             updateNotification(errMsg)
             delay(2000)
             DaemonController.stopDaemon()
-            stopSelf()
-            return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf(startId)
+            return@withLock
         }
         
         val myGen = synchronized(stateLock) {
@@ -289,12 +299,13 @@ class NfqueueService : Service() {
         Log.i(TAG, "[DEBUG] ========== NFQUEUE SERVICE STARTED ==========")
     }
     
-    private suspend fun stopNfqueue() {
+    private suspend fun stopNfqueue(stopStartId: Int? = null) = lifecycleMutex.withLock {
         Log.i(TAG, "Stopping NFQUEUE service...")
         
+        // Invalidate pending reloads and status updates immediately while keeping
+        // _isRunning true until daemon cleanup finishes so Start cannot overlap Stop.
         synchronized(stateLock) {
             sessionGeneration++
-            _isRunning.value = false
             _lastError.value = null
             reloadJob?.cancel()
             reloadJob = null
@@ -308,15 +319,15 @@ class NfqueueService : Service() {
         // Stop daemon
         DaemonController.stopDaemon()
         
-        synchronized(stateLock) {
-            if (!_isRunning.value) {
-                _stats.value = RootStats()
-            }
+        val targetStopId = synchronized(stateLock) {
+            _isRunning.value = false
+            _stats.value = RootStats()
+            stopStartId ?: lastStartId
         }
         LogManager.i("NFQUEUE stopped")
         
         stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+        if (targetStopId > 0) stopSelf(targetStopId) else stopSelf()
     }
     
     private fun loadSettings() {
@@ -386,23 +397,30 @@ class NfqueueService : Service() {
                         )
                     }
                     if (!status.running) {
-                        val shouldNotify = synchronized(stateLock) {
+                        val shouldStop = synchronized(stateLock) {
                             if (!_isRunning.value || sessionGeneration != expectedGen) {
                                 false
                             } else {
                                 sessionGeneration++
-                                _isRunning.value = false
                                 reloadJob?.cancel()
                                 reloadJob = null
                                 true
                             }
                         }
-                        if (shouldNotify) {
-                            // Daemon stopped unexpectedly
-                            Log.w(TAG, "Daemon stopped unexpectedly")
-                            updateNotification(getString(R.string.root_connection_lost))
-                            delay(2000)
-                            stopSelf()
+                        if (shouldStop) {
+                            lifecycleMutex.withLock {
+                                // Daemon stopped unexpectedly
+                                Log.w(TAG, "Daemon stopped unexpectedly")
+                                updateNotification(getString(R.string.root_connection_lost))
+                                delay(2000)
+                                val targetStopId = synchronized(stateLock) {
+                                    _isRunning.value = false
+                                    _stats.value = RootStats()
+                                    lastStartId
+                                }
+                                stopForeground(STOP_FOREGROUND_REMOVE)
+                                if (targetStopId > 0) stopSelf(targetStopId) else stopSelf()
+                            }
                         }
                         break
                     }

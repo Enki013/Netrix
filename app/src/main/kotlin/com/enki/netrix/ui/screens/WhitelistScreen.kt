@@ -146,6 +146,13 @@ fun WhitelistScreen(
                                     color = MaterialTheme.colorScheme.onErrorContainer
                                 )
                             }
+                            if (loadValidation.payloadTooLarge) {
+                                Text(
+                                    text = stringResource(R.string.whitelist_warning_payload_too_large),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
                             if (loadValidation.invalidEntryCount > 0) {
                                 Text(
                                     text = stringResource(R.string.whitelist_warning_invalid),
@@ -209,6 +216,7 @@ fun WhitelistScreen(
                 DomainMatcher.WhitelistValidationError.EMPTY -> stringResource(R.string.whitelist_error_empty)
                 DomainMatcher.WhitelistValidationError.TOO_LONG -> stringResource(R.string.whitelist_error_too_long)
                 DomainMatcher.WhitelistValidationError.TOO_MANY_ENTRIES -> stringResource(R.string.whitelist_error_too_many)
+                DomainMatcher.WhitelistValidationError.PAYLOAD_TOO_LARGE -> stringResource(R.string.whitelist_error_payload_too_large)
                 DomainMatcher.WhitelistValidationError.INVALID_CHARS -> stringResource(R.string.whitelist_error_invalid)
                 null -> null
             }
@@ -245,10 +253,10 @@ fun WhitelistScreen(
                 confirmButton = { 
                     TextButton(onClick = {
                         val clean = DomainMatcher.sanitizeWhitelistEntry(domainInput)
-                        val error = DomainMatcher.validateWhitelistEntry(
+                        val error = DomainMatcher.validateWhitelistChange(
                             entry = clean,
-                            existingCount = settings.whitelist.size,
-                            isEditingExisting = domainToEdit != null || settings.whitelist.contains(clean)
+                            currentEntries = settings.whitelist,
+                            editingDomain = domainToEdit
                         )
                         if (error != null) {
                             inputError = error

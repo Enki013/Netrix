@@ -124,7 +124,9 @@
     <string name="whitelist_error_too_long">Domain must be 255 bytes or fewer</string>
     <string name="whitelist_error_too_many">Whitelist limit reached (max 4096 entries)</string>
     <string name="whitelist_error_invalid">Domain cannot contain spaces or control characters</string>
+    <string name="whitelist_error_payload_too_large">Whitelist exceeds maximum size for Root mode</string>
     <string name="whitelist_warning_too_many">Saved whitelist exceeds 4096 entries; remove extra entries for Root mode</string>
+    <string name="whitelist_warning_payload_too_large">Saved whitelist exceeds maximum size for Root mode; remove some entries</string>
     <string name="whitelist_warning_invalid">Saved whitelist contains invalid or &gt;255-byte entries; edit or remove them</string>
     
     <!-- Log Screen -->

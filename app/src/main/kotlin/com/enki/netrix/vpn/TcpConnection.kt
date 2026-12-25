@@ -115,7 +115,7 @@ class TcpConnection(
         val dest = "${packet.destinationAddress.hostAddress}:${packet.destinationPort}"
         LogManager.i("TCP Request Started -> $dest")
 
-        sessions[key]?.let { if (it.state != SessionState.CLOSED) closeSession(key) }
+        sessions[key]?.let { if (it.state != SessionState.CLOSED) closeSession(it) }
 
         val session = TcpSession(
             key = key,
@@ -192,7 +192,7 @@ class TcpConnection(
                 sendRst(session)
             }
             runCatching { socket?.close() }
-            closeSession(session.key)
+            closeSession(session)
         }
     }
 
@@ -293,7 +293,7 @@ class TcpConnection(
                 LogManager.e("Data Send Error (${session.dstIp.hostAddress}): ${e.message}")
                 sendRst(session)
             }
-            closeSession(session.key)
+            closeSession(session)
         }
     }
 
@@ -336,7 +336,7 @@ class TcpConnection(
                 sendRst(session)
             }
         } finally {
-            closeSession(session.key)
+            closeSession(session)
         }
     }
 
@@ -542,16 +542,23 @@ class TcpConnection(
         return data
     }
 
+    private fun closeSession(session: TcpSession) {
+        sessions.remove(session.key, session)
+        terminateSession(session)
+    }
+
     private fun closeSession(key: String) {
-        sessions.remove(key)?.let { session ->
-            session.lock.withLock {
-                if (session.state == SessionState.CLOSED) return
-                session.state = SessionState.CLOSED
-                session.writeQueue.clear()
-                session.writeQueue.offer(CLOSE_SENTINEL)
-                runCatching { session.socket?.close() }
-                session.socket = null
-            }
+        sessions.remove(key)?.let { terminateSession(it) }
+    }
+
+    private fun terminateSession(session: TcpSession) {
+        session.lock.withLock {
+            if (session.state == SessionState.CLOSED) return
+            session.state = SessionState.CLOSED
+            session.writeQueue.clear()
+            session.writeQueue.offer(CLOSE_SENTINEL)
+            runCatching { session.socket?.close() }
+            session.socket = null
         }
     }
 

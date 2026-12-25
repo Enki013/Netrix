@@ -713,51 +713,49 @@ static bool has_iptables_tool(const char* ipt) {
     return system(cmd) == 0;
 }
 
-static void clear_family_chains(const char* ipt) {
+static void clear_chain(const char* ipt, const char* table, const char* chain) {
     char cmd[256];
     for (int i = 0; i < 5; i++) {
-        snprintf(cmd, sizeof(cmd), "%s -t mangle -D OUTPUT -j NETRIX_OUT 2>/dev/null", ipt);
+        snprintf(cmd, sizeof(cmd), "%s -t %s -D OUTPUT -j %s 2>/dev/null", ipt, table, chain);
         if (system(cmd) != 0) break;
     }
-    snprintf(cmd, sizeof(cmd), "%s -t mangle -F NETRIX_OUT 2>/dev/null", ipt);
+    snprintf(cmd, sizeof(cmd), "%s -t %s -F %s 2>/dev/null", ipt, table, chain);
     (void)system(cmd);
-    snprintf(cmd, sizeof(cmd), "%s -t mangle -X NETRIX_OUT 2>/dev/null", ipt);
-    (void)system(cmd);
-
-    for (int i = 0; i < 5; i++) {
-        snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
-        if (system(cmd) != 0) break;
-    }
-    snprintf(cmd, sizeof(cmd), "%s -t filter -F NETRIX_QUIC 2>/dev/null", ipt);
-    (void)system(cmd);
-    snprintf(cmd, sizeof(cmd), "%s -t filter -X NETRIX_QUIC 2>/dev/null", ipt);
+    snprintf(cmd, sizeof(cmd), "%s -t %s -X %s 2>/dev/null", ipt, table, chain);
     (void)system(cmd);
 }
 
-static int add_nfqueue_port_rule(const char* ipt, int port) {
+static void clear_family_chains(const char* ipt) {
+    clear_chain(ipt, "mangle", "NETRIX_OUT_NEW");
+    clear_chain(ipt, "mangle", "NETRIX_OUT");
+    clear_chain(ipt, "filter", "NETRIX_QUIC_NEW");
+    clear_chain(ipt, "filter", "NETRIX_QUIC");
+}
+
+static int add_nfqueue_port_rule(const char* ipt, const char* chain, int port) {
     char cmd[512];
     snprintf(cmd, sizeof(cmd),
-             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "%s -t mangle -A %s -p tcp --dport %d "
              "-m connbytes --connbytes-dir=original --connbytes-mode=packets --connbytes 1:8 "
              "-j NFQUEUE --queue-num 0 --queue-bypass 2>&1",
-             ipt, port);
+             ipt, chain, port);
     if (system(cmd) == 0) {
         return 0;
     }
 
     LOG("connbytes unavailable for %s port %d; falling back to plain NFQUEUE", ipt, port);
     snprintf(cmd, sizeof(cmd),
-             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "%s -t mangle -A %s -p tcp --dport %d "
              "-j NFQUEUE --queue-num 0 --queue-bypass 2>&1",
-             ipt, port);
+             ipt, chain, port);
     if (system(cmd) == 0) {
         return 0;
     }
 
     snprintf(cmd, sizeof(cmd),
-             "%s -t mangle -A NETRIX_OUT -p tcp --dport %d "
+             "%s -t mangle -A %s -p tcp --dport %d "
              "-j NFQUEUE --queue-num 0 2>&1",
-             ipt, port);
+             ipt, chain, port);
     return system(cmd) == 0 ? 0 : -1;
 }
 
@@ -768,88 +766,117 @@ static int setup_family_iptables(const char* ipt, bool is_ipv6, const DpiBypassS
     }
 
     char cmd[512];
+    int rc = 0;
 
-    // Setup mangle/NETRIX_OUT for TCP handshake/first packets only
-    snprintf(cmd, sizeof(cmd),
-             "%s -t mangle -N NETRIX_OUT 2>/dev/null || %s -t mangle -F NETRIX_OUT",
-             ipt, ipt);
+    // Build replacement mangle/NETRIX_OUT in a staging chain so live rules survive failures.
+    clear_chain(ipt, "mangle", "NETRIX_OUT_NEW");
+    snprintf(cmd, sizeof(cmd), "%s -t mangle -N NETRIX_OUT_NEW 2>&1", ipt);
     if (system(cmd) != 0) {
-        LOG("Failed to create/flush %s mangle/NETRIX_OUT", ipt);
+        LOG("Failed to create %s mangle/NETRIX_OUT_NEW", ipt);
         return -1;
     }
 
     // Bypass root-owned daemon raw sockets to prevent feedback loops
     snprintf(cmd, sizeof(cmd),
-             "%s -t mangle -A NETRIX_OUT -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
+             "%s -t mangle -A NETRIX_OUT_NEW -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
     (void)system(cmd);
 
-    int rc = 0;
-    if (cfg->desync_https && add_nfqueue_port_rule(ipt, 443) != 0) {
+    bool mangle_ok = true;
+    if (cfg->desync_https && add_nfqueue_port_rule(ipt, "NETRIX_OUT_NEW", 443) != 0) {
         LOG("Failed to add %s HTTPS NFQUEUE rule", ipt);
-        rc = -1;
+        mangle_ok = false;
     }
-    if (cfg->desync_http && add_nfqueue_port_rule(ipt, 80) != 0) {
+    if (cfg->desync_http && add_nfqueue_port_rule(ipt, "NETRIX_OUT_NEW", 80) != 0) {
         LOG("Failed to add %s HTTP NFQUEUE rule", ipt);
-        rc = -1;
+        mangle_ok = false;
     }
 
-    for (int i = 0; i < 5; i++) {
-        snprintf(cmd, sizeof(cmd), "%s -t mangle -D OUTPUT -j NETRIX_OUT 2>/dev/null", ipt);
-        if (system(cmd) != 0) break;
+    if (mangle_ok) {
+        snprintf(cmd, sizeof(cmd), "%s -t mangle -I OUTPUT 1 -j NETRIX_OUT_NEW 2>&1", ipt);
+        if (system(cmd) != 0) {
+            LOG("Failed to attach %s mangle/NETRIX_OUT_NEW to OUTPUT", ipt);
+            mangle_ok = false;
+        }
     }
-    snprintf(cmd, sizeof(cmd), "%s -t mangle -I OUTPUT 1 -j NETRIX_OUT 2>&1", ipt);
+
+    if (!mangle_ok) {
+        clear_chain(ipt, "mangle", "NETRIX_OUT_NEW");
+        return -1;
+    }
+
+    // Swap live hook to the populated chain, remove old chain, and rename staging chain.
+    clear_chain(ipt, "mangle", "NETRIX_OUT");
+    snprintf(cmd, sizeof(cmd), "%s -t mangle -E NETRIX_OUT_NEW NETRIX_OUT 2>&1", ipt);
     if (system(cmd) != 0) {
-        LOG("Failed to attach %s mangle/NETRIX_OUT to OUTPUT", ipt);
+        LOG("Warning: failed to rename %s mangle/NETRIX_OUT_NEW to NETRIX_OUT", ipt);
         rc = -1;
     }
 
-    // Setup filter/NETRIX_QUIC for UDP/443 rejection when block_quic is enabled
+    // Setup filter/NETRIX_QUIC via staging chain for UDP/443 rejection when block_quic is enabled.
     if (cfg->block_quic) {
-        snprintf(cmd, sizeof(cmd),
-                 "%s -t filter -N NETRIX_QUIC 2>/dev/null || %s -t filter -F NETRIX_QUIC",
-                 ipt, ipt);
-        if (system(cmd) == 0) {
+        clear_chain(ipt, "filter", "NETRIX_QUIC_NEW");
+        snprintf(cmd, sizeof(cmd), "%s -t filter -N NETRIX_QUIC_NEW 2>&1", ipt);
+        bool quic_ok = (system(cmd) == 0);
+        if (quic_ok) {
             snprintf(cmd, sizeof(cmd),
-                     "%s -t filter -A NETRIX_QUIC -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
+                     "%s -t filter -A NETRIX_QUIC_NEW -m owner --uid-owner 0 -j RETURN 2>&1", ipt);
             (void)system(cmd);
 
             snprintf(cmd, sizeof(cmd),
-                     "%s -t filter -A NETRIX_QUIC -p udp --dport 443 -j REJECT --reject-with %s 2>&1",
+                     "%s -t filter -A NETRIX_QUIC_NEW -p udp --dport 443 -j REJECT --reject-with %s 2>&1",
                      ipt, is_ipv6 ? "icmp6-port-unreachable" : "icmp-port-unreachable");
             if (system(cmd) != 0) {
                 snprintf(cmd, sizeof(cmd),
-                         "%s -t filter -A NETRIX_QUIC -p udp --dport 443 -j DROP 2>&1", ipt);
-                (void)system(cmd);
+                         "%s -t filter -A NETRIX_QUIC_NEW -p udp --dport 443 -j DROP 2>&1", ipt);
+                if (system(cmd) != 0) {
+                    quic_ok = false;
+                }
             }
-
-            for (int i = 0; i < 5; i++) {
-                snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
-                if (system(cmd) != 0) break;
+        }
+        if (quic_ok) {
+            snprintf(cmd, sizeof(cmd), "%s -t filter -I OUTPUT 1 -j NETRIX_QUIC_NEW 2>&1", ipt);
+            if (system(cmd) != 0) {
+                quic_ok = false;
             }
-            snprintf(cmd, sizeof(cmd), "%s -t filter -I OUTPUT 1 -j NETRIX_QUIC 2>&1", ipt);
-            (void)system(cmd);
+        }
+        if (!quic_ok) {
+            clear_chain(ipt, "filter", "NETRIX_QUIC_NEW");
+            LOG("Warning: failed to stage %s filter/NETRIX_QUIC; keeping previous QUIC rules", ipt);
+            rc = -1;
+        } else {
+            clear_chain(ipt, "filter", "NETRIX_QUIC");
+            snprintf(cmd, sizeof(cmd), "%s -t filter -E NETRIX_QUIC_NEW NETRIX_QUIC 2>&1", ipt);
+            if (system(cmd) != 0) {
+                LOG("Warning: failed to rename %s filter/NETRIX_QUIC_NEW to NETRIX_QUIC", ipt);
+                rc = -1;
+            }
         }
     } else {
-        for (int i = 0; i < 5; i++) {
-            snprintf(cmd, sizeof(cmd), "%s -t filter -D OUTPUT -j NETRIX_QUIC 2>/dev/null", ipt);
-            if (system(cmd) != 0) break;
-        }
-        snprintf(cmd, sizeof(cmd), "%s -t filter -F NETRIX_QUIC 2>/dev/null", ipt);
-        (void)system(cmd);
-        snprintf(cmd, sizeof(cmd), "%s -t filter -X NETRIX_QUIC 2>/dev/null", ipt);
-        (void)system(cmd);
+        clear_chain(ipt, "filter", "NETRIX_QUIC_NEW");
+        clear_chain(ipt, "filter", "NETRIX_QUIC");
     }
 
     return rc;
 }
 
+static void clear_legacy_iptables_rules(void) {
+    // Remove legacy OUTPUT rules written by older Netrix releases
+    for (int i = 0; i < 5; i++) {
+        (void)system("iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null");
+        (void)system("iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 2>/dev/null");
+        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
+    }
+}
+
 static int setup_iptables(const DpiBypassSettings* cfg) {
     LOG("=== SETTING UP IPTABLES/IP6TABLES (mangle/connbytes + QUIC) ===");
-    clear_iptables();
+    clear_legacy_iptables_rules();
 
     if (setup_family_iptables("iptables", false, cfg) < 0) {
         g_ipv4_rules_incomplete = true;
-        g_ipv6_rules_incomplete = true;
         return -1;
     }
     g_ipv4_rules_incomplete = false;
@@ -866,10 +893,9 @@ static int setup_iptables(const DpiBypassSettings* cfg) {
 }
 
 static void retry_ipv6_iptables(const DpiBypassSettings* cfg) {
-    clear_family_chains("ip6tables");
     if (setup_family_iptables("ip6tables", true, cfg) < 0) {
         g_ipv6_rules_incomplete = true;
-        LOG("Warning: ip6tables retry still incomplete; IPv4 rules remain active");
+        LOG("Warning: ip6tables retry still incomplete; keeping existing rules");
     } else {
         g_ipv6_rules_incomplete = false;
         LOG("ip6tables rules repaired on reload");
@@ -882,16 +908,7 @@ static int clear_iptables(void) {
     g_ipv6_rules_incomplete = false;
     clear_family_chains("iptables");
     clear_family_chains("ip6tables");
-
-    // Remove legacy OUTPUT rules written by older Netrix releases
-    for (int i = 0; i < 5; i++) {
-        (void)system("iptables -D OUTPUT -m owner --uid-owner 0 -j ACCEPT 2>/dev/null");
-        (void)system("iptables -D OUTPUT -m mark --mark 0x10DEAD -j ACCEPT 2>/dev/null");
-        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 2>/dev/null");
-        (void)system("iptables -D OUTPUT -p tcp --dport 443 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
-        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 2>/dev/null");
-        (void)system("iptables -D OUTPUT -p tcp --dport 80 -j NFQUEUE --queue-num 0 --queue-bypass 2>/dev/null");
-    }
+    clear_legacy_iptables_rules();
     return 0;
 }
 

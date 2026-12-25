@@ -135,7 +135,7 @@ class BypassVpnService : VpnService() {
                     if (!validation.isValid) {
                         Log.w(
                             TAG,
-                            "Saved whitelist validation warning: tooMany=${validation.tooManyEntries}, invalid=${validation.invalidEntryCount}"
+                            "Saved whitelist validation warning: tooMany=${validation.tooManyEntries}, payloadTooLarge=${validation.payloadTooLarge}, invalid=${validation.invalidEntryCount}"
                         )
                     }
                 }

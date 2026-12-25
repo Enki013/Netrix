@@ -97,4 +97,37 @@ class DomainMatcherTest {
         assertEquals(0, oversizedResult.invalidEntryCount)
         assertEquals(DomainMatcher.MAX_WHITELIST_ENTRIES + 1, oversizedSet.size)
     }
+
+    @Test
+    fun serializedWhitelistPayloadLimitProtectsDaemonCommandBuffer() {
+        assertEquals(2, DomainMatcher.serializedWhitelistBytes(emptyList()))
+        assertEquals(
+            "[\"a.com\",\"b.org\"]".toByteArray(Charsets.UTF_8).size,
+            DomainMatcher.serializedWhitelistBytes(listOf("a.com", "b.org"))
+        )
+        // Quoted/escaped characters count as 2 bytes each just like NfqueueSettings.toJson().
+        assertEquals(
+            "[\"a\\\"b\\\\c\"]".toByteArray(Charsets.UTF_8).size,
+            DomainMatcher.serializedWhitelistBytes(listOf("a\"b\\c"))
+        )
+
+        // Build 256 valid entries (~59.8 KB serialized <= 60,000); adding one more crosses the limit.
+        val prefix = "sub.".repeat(54) // 216 bytes
+        val nearLimitEntries = (0 until 256).map { "$prefix$it.example.com" }.toSet()
+        assertTrue(DomainMatcher.serializedWhitelistBytes(nearLimitEntries) <= DomainMatcher.MAX_WHITELIST_SERIALIZED_BYTES)
+
+        val extraEntry = "${prefix}999.example.com"
+        assertEquals(
+            DomainMatcher.WhitelistValidationError.PAYLOAD_TOO_LARGE,
+            DomainMatcher.validateWhitelistChange(extraEntry, nearLimitEntries)
+        )
+
+        val overPayloadSet = nearLimitEntries + extraEntry
+        val storedCheck = DomainMatcher.validateStoredWhitelist(overPayloadSet)
+        assertFalse(storedCheck.isValid)
+        assertFalse(storedCheck.tooManyEntries)
+        assertTrue(storedCheck.payloadTooLarge)
+        assertEquals(0, storedCheck.invalidEntryCount)
+        assertEquals(257, overPayloadSet.size)
+    }
 }
