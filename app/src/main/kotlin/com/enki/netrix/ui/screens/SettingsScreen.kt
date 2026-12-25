@@ -1,5 +1,6 @@
 package com.enki.netrix.ui.screens
 
+import android.os.Build
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
@@ -26,13 +27,20 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.enki.netrix.data.*
 import com.enki.netrix.native.NfqueueService
+import com.enki.netrix.native.PrivateDnsMode
+import com.enki.netrix.native.RootDnsManager
 import com.enki.netrix.native.RootHelper
 import com.enki.netrix.vpn.BypassVpnService
 import com.enki.netrix.vpn.LogManager
 import com.enki.netrix.R
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -43,6 +51,7 @@ fun SettingsScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val uriHandler = LocalUriHandler.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     
     val appVersion = remember {
         try {
@@ -53,13 +62,38 @@ fun SettingsScreen(
     
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     var settings by remember { mutableStateOf(DpiSettings()) }
-    val isVpnRunning by BypassVpnService.isRunning.collectAsState()
+    val isNfqueueRunning by NfqueueService.isRunning.collectAsState()
+
+    val hasSuBinary = remember { RootHelper.hasSuBinary() }
+    var isRooted by remember { mutableStateOf<Boolean?>(if (RootHelper.isRootConfirmed()) true else null) }
+    val isNfqueueAvailable = remember { NfqueueService.isAvailable() }
+    var systemDnsState by remember { mutableStateOf(RootDnsManager.readSystemState(context)) }
     
     LaunchedEffect(Unit) {
         SettingsRepository.settings.collect { loadedSettings ->
             settings = loadedSettings
             LogManager.enabled = loadedSettings.enableLogs
         }
+    }
+
+    LaunchedEffect(hasSuBinary) {
+        if (hasSuBinary && isRooted == null) {
+            isRooted = withContext(Dispatchers.IO) { RootHelper.isRooted() }
+        }
+    }
+
+    LaunchedEffect(settings.useRootMode, isNfqueueRunning) {
+        systemDnsState = RootDnsManager.readSystemState(context)
+    }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                systemDnsState = RootDnsManager.readSystemState(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
     
     fun updateSettings(newSettings: DpiSettings) {
@@ -94,6 +128,7 @@ fun SettingsScreen(
 
             // === 1. BYPASS METHOD ===
             item {
+                val activeMethod = if (settings.useRootMode) settings.desyncMethod.forRootDaemon() else settings.desyncMethod
                 SettingsSection(title = stringResource(R.string.settings_bypass_method)) {
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         if (!settings.useRootMode) {
@@ -120,19 +155,19 @@ fun SettingsScreen(
                         } else {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.SPLIT,
+                                    selected = activeMethod == DesyncMethod.SPLIT,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT)) },
                                     label = { Text(stringResource(R.string.bypass_split)) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.SPLIT_REVERSE,
+                                    selected = activeMethod == DesyncMethod.SPLIT_REVERSE,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT_REVERSE)) },
                                     label = { Text(stringResource(R.string.bypass_split_reverse)) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.DISORDER,
+                                    selected = activeMethod == DesyncMethod.DISORDER,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
                                     label = { Text(stringResource(R.string.bypass_disorder)) },
                                     modifier = Modifier.weight(1f)
@@ -143,13 +178,13 @@ fun SettingsScreen(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.FAKE,
+                                    selected = activeMethod == DesyncMethod.FAKE,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.FAKE)) },
                                     label = { Text(stringResource(R.string.bypass_fake)) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.GECIT_FAKE,
+                                    selected = activeMethod == DesyncMethod.GECIT_FAKE,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.GECIT_FAKE)) },
                                     label = { Text(stringResource(R.string.bypass_gecit_fake)) },
                                     modifier = Modifier.weight(1f)
@@ -164,9 +199,10 @@ fun SettingsScreen(
             
             // === 2. ADVANCED SETTINGS ===
             item {
+                val activeMethod = if (settings.useRootMode) settings.desyncMethod.forRootDaemon() else settings.desyncMethod
                 SettingsSection(title = stringResource(R.string.settings_advanced)) {
                     // Split position: fallback offset when SNI/Host is unavailable
-                    if (settings.desyncMethod in listOf(
+                    if (activeMethod in listOf(
                             DesyncMethod.TLS_RECORD_SPLIT,
                             DesyncMethod.SPLIT,
                             DesyncMethod.SPLIT_REVERSE,
@@ -177,10 +213,10 @@ fun SettingsScreen(
                         SettingsSliderRow(stringResource(R.string.advanced_split_position), settings.firstPacketSize.toFloat(), 1f..64f, { updateSettings(settings.copy(firstPacketSize = it.toInt())) }, "${settings.firstPacketSize}. byte")
                     }
                     // Fragment count: For DISORDER
-                    if (settings.desyncMethod == DesyncMethod.DISORDER) {
+                    if (activeMethod == DesyncMethod.DISORDER) {
                         SettingsSliderRow(stringResource(R.string.advanced_fragment_count), settings.splitCount.toFloat(), 2f..10f, { updateSettings(settings.copy(splitCount = it.toInt())) }, "${settings.splitCount}")
                     }
-                    if (settings.desyncMethod == DesyncMethod.GECIT_FAKE) {
+                    if (activeMethod == DesyncMethod.GECIT_FAKE) {
                         SettingsSliderRow(
                             stringResource(R.string.advanced_fake_ttl),
                             settings.fakeTtl.toFloat(),
@@ -197,24 +233,103 @@ fun SettingsScreen(
 
             // === 3. DNS AND CONNECTION ===
             item {
+                val rootTargetHostname = RootDnsManager.targetHostnameFor(settings)
+                val rootDnsSupported = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P
                 SettingsSection(title = stringResource(R.string.settings_dns_connection)) {
-                    val dohDisabled = settings.useRootMode && !isVpnRunning
-                    SettingsSwitchRow(
-                        icon = Icons.Default.Lock,
-                        title = stringResource(R.string.dns_doh),
-                        subtitle = if (dohDisabled) {
-                            stringResource(R.string.dns_doh_vpn_only)
-                        } else {
-                            stringResource(R.string.dns_doh_desc)
-                        },
-                        checked = if (dohDisabled) false else settings.useDoh,
-                        enabled = !dohDisabled
-                    ) { updateSettings(settings.copy(useDoh = it)) }
+                    if (settings.useRootMode) {
+                        SettingsSwitchRow(
+                            icon = Icons.Default.Lock,
+                            title = stringResource(R.string.dns_root_auto_title),
+                            subtitle = if (rootDnsSupported) {
+                                stringResource(R.string.dns_root_auto_desc, rootTargetHostname)
+                            } else {
+                                stringResource(R.string.root_dns_unsupported_desc)
+                            },
+                            checked = if (rootDnsSupported) settings.useDoh else false,
+                            enabled = rootDnsSupported
+                        ) { enabled ->
+                            val updated = settings.copy(useDoh = enabled)
+                            updateSettings(updated)
+                            if (!enabled && !isNfqueueRunning) {
+                                scope.launch {
+                                    RootDnsManager.restoreIfManaged(context, updated, isServiceRunning = false)
+                                    systemDnsState = RootDnsManager.readSystemState(context)
+                                }
+                            }
+                        }
+                    } else {
+                        SettingsSwitchRow(
+                            icon = Icons.Default.Lock,
+                            title = stringResource(R.string.dns_doh),
+                            subtitle = stringResource(R.string.dns_doh_desc),
+                            checked = settings.useDoh
+                        ) { updateSettings(settings.copy(useDoh = it)) }
+                    }
                     SettingsSwitchRow(Icons.Default.Dns, stringResource(R.string.dns_custom), stringResource(R.string.dns_custom_desc), settings.customDnsEnabled) { updateSettings(settings.copy(customDnsEnabled = it)) }
                     if (settings.customDnsEnabled) {
                         SingleChoiceRow(settings.customDns, listOf("94.140.14.14" to stringResource(R.string.dns_adguard), "76.76.2.2" to stringResource(R.string.dns_controld), "1.1.1.1" to stringResource(R.string.dns_cloudflare))) { 
                             val dns2 = when(it) { "94.140.14.14"->"94.140.15.15" "76.76.2.2"->"76.76.10.2" else->"1.0.0.1" }
                             updateSettings(settings.copy(customDns = it, customDns2 = dns2)) 
+                        }
+                    }
+                    if (settings.useRootMode) {
+                        val dnsSubtitle = when {
+                            systemDnsState.isStrictHostnameActive ->
+                                stringResource(R.string.root_dns_system_active, systemDnsState.specifier ?: "")
+                            systemDnsState.mode == PrivateDnsMode.OFF ->
+                                stringResource(R.string.root_dns_system_off)
+                            else ->
+                                stringResource(R.string.root_dns_system_auto_unprotected)
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { RootDnsManager.openSystemDnsSettings(context) }
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(40.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(
+                                        if (systemDnsState.isStrictHostnameActive) {
+                                            MaterialTheme.colorScheme.secondaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.errorContainer
+                                        }
+                                    ),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = if (systemDnsState.isStrictHostnameActive) Icons.Default.VerifiedUser else Icons.Default.Warning,
+                                    contentDescription = null,
+                                    tint = if (systemDnsState.isStrictHostnameActive) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onErrorContainer
+                                    }
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(16.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    stringResource(R.string.root_dns_system_settings_title),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.Medium
+                                )
+                                Text(
+                                    dnsSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Icon(
+                                Icons.AutoMirrored.Filled.ArrowForwardIos,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
                     SettingsSwitchRow(Icons.Outlined.Speed, stringResource(R.string.quic_block), stringResource(R.string.quic_block_desc), settings.blockQuic) { updateSettings(settings.copy(blockQuic = it)) }
@@ -312,29 +427,50 @@ fun SettingsScreen(
 
             // === 6. SYSTEM ===
             item {
-                // Root check
-                val isRooted = remember { RootHelper.isRooted() }
-                val isNfqueueAvailable = remember { NfqueueService.isAvailable() }
+                val rootGranted = isRooted == true
+                val rootSubtitle = when {
+                    !hasSuBinary -> stringResource(R.string.root_required)
+                    isRooted == null -> stringResource(R.string.root_checking)
+                    !rootGranted -> stringResource(R.string.root_required)
+                    !isNfqueueAvailable -> stringResource(R.string.daemon_not_found)
+                    else -> stringResource(R.string.root_mode_desc)
+                }
                 
                 SettingsSection(title = stringResource(R.string.settings_system)) {
-                    // Root Mode toggle (always show, disabled if no root)
+                    // Root Mode toggle (always show, disabled if no su/daemon or check in progress)
                     SettingsSwitchRow(
                         icon = Icons.Default.AdminPanelSettings,
                         title = stringResource(R.string.root_mode),
-                        subtitle = when {
-                            !isRooted -> stringResource(R.string.root_required)
-                            !isNfqueueAvailable -> stringResource(R.string.daemon_not_found)
-                            else -> stringResource(R.string.root_mode_desc)
-                        },
-                        checked = settings.useRootMode && isRooted && isNfqueueAvailable,
-                        onCheckedChange = { 
-                            if (isRooted && isNfqueueAvailable) {
-                                val nextMethod = if (it) {
-                                    settings.desyncMethod.forRootDaemon()
+                        subtitle = rootSubtitle,
+                        checked = settings.useRootMode && rootGranted && isNfqueueAvailable,
+                        enabled = hasSuBinary && isNfqueueAvailable && isRooted != null,
+                        onCheckedChange = { enabled ->
+                            if (!enabled) {
+                                NfqueueService.clearLastError()
+                                val nextMethod = settings.desyncMethod.safeForVpnStream()
+                                val updated = settings.copy(useRootMode = false, desyncMethod = nextMethod)
+                                updateSettings(updated)
+                                if (isNfqueueRunning) {
+                                    NfqueueService.stop(context)
                                 } else {
-                                    settings.desyncMethod.safeForVpnStream()
+                                    scope.launch {
+                                        RootDnsManager.restoreIfManaged(context, updated, isServiceRunning = false)
+                                        systemDnsState = RootDnsManager.readSystemState(context)
+                                    }
                                 }
-                                updateSettings(settings.copy(useRootMode = it, desyncMethod = nextMethod))
+                            } else if (rootGranted) {
+                                val nextMethod = settings.desyncMethod.forRootDaemon()
+                                updateSettings(settings.copy(useRootMode = true, desyncMethod = nextMethod))
+                            } else {
+                                scope.launch {
+                                    isRooted = null
+                                    val granted = withContext(Dispatchers.IO) { RootHelper.isRooted(forceCheck = true) }
+                                    isRooted = granted
+                                    if (granted && isNfqueueAvailable) {
+                                        val nextMethod = settings.desyncMethod.forRootDaemon()
+                                        updateSettings(settings.copy(useRootMode = true, desyncMethod = nextMethod))
+                                    }
+                                }
                             }
                         }
                     )
@@ -345,7 +481,22 @@ fun SettingsScreen(
             // === 7. SIFIRLA ===
             item {
                 Box(modifier = Modifier.fillMaxWidth().padding(16.dp), contentAlignment = Alignment.Center) {
-                    TextButton(onClick = { updateSettings(DpiSettings()) }) { Text(stringResource(R.string.settings_reset_default), color = MaterialTheme.colorScheme.error) }
+                    TextButton(onClick = {
+                        val wasRootMode = settings.useRootMode
+                        val defaults = DpiSettings()
+                        updateSettings(defaults)
+                        if (wasRootMode) {
+                            NfqueueService.clearLastError()
+                            if (isNfqueueRunning) {
+                                NfqueueService.stop(context)
+                            } else {
+                                scope.launch {
+                                    RootDnsManager.restoreIfManaged(context, defaults, isServiceRunning = false)
+                                    systemDnsState = RootDnsManager.readSystemState(context)
+                                }
+                            }
+                        }
+                    }) { Text(stringResource(R.string.settings_reset_default), color = MaterialTheme.colorScheme.error) }
                 }
             }
             

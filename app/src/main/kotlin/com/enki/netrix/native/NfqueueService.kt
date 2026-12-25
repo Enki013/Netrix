@@ -108,6 +108,13 @@ class NfqueueService : Service() {
                 context.startService(intent)
             }
         }
+
+        /**
+         * Clear the last Root-mode error displayed in the UI.
+         */
+        fun clearLastError() {
+            _lastError.value = null
+        }
     }
     
     private val stateLock = Any()
@@ -167,11 +174,12 @@ class NfqueueService : Service() {
         }
         serviceScope.cancel()
         runBlocking(Dispatchers.IO) {
-            withTimeoutOrNull(3_000) {
+            withTimeoutOrNull(5_000) {
                 // Always attempt daemon cleanup on service teardown, even if the
                 // UI state never reached "running" during a failed startup.
                 runCatching { DaemonController.stopNfqueue() }
                 runCatching { DaemonController.stopDaemon() }
+                runCatching { RootDnsManager.restoreIfManagedSync(this@NfqueueService, _settings) }
             }
         }
         super.onDestroy()
@@ -181,6 +189,10 @@ class NfqueueService : Service() {
         if (_isRunning.value) {
             Log.w(TAG, "[DEBUG] NFQUEUE already running, skipping")
             return@withLock
+        }
+
+        synchronized(stateLock) {
+            _lastError.value = null
         }
 
         // Root NFQUEUE and Android VpnService modes are mutually exclusive.
@@ -202,14 +214,18 @@ class NfqueueService : Service() {
         
         // Check root
         Log.i(TAG, "[DEBUG] Step 3: Checking root access...")
-        val isRooted = RootHelper.isRooted()
+        val isRooted = RootHelper.isRooted(forceCheck = true)
         Log.i(TAG, "[DEBUG] Root status: $isRooted")
         
         if (!isRooted) {
             Log.e(TAG, "[DEBUG] FAILED: Device is not rooted!")
-            updateNotification(getString(R.string.root_no_access))
+            val errMsg = getString(R.string.root_no_access)
+            synchronized(stateLock) {
+                _lastError.value = errMsg
+                _isRunning.value = false
+            }
+            updateNotification(errMsg)
             delay(2000)
-            _isRunning.value = false
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
             return@withLock
@@ -235,8 +251,11 @@ class NfqueueService : Service() {
                 !RootHelper.isRooted() -> getString(R.string.root_no_access)
                 else -> getString(R.string.root_daemon_error)
             }
+            synchronized(stateLock) {
+                _lastError.value = errorMsg
+                _isRunning.value = false
+            }
             updateNotification(getString(R.string.root_error_prefix, errorMsg))
-            _isRunning.value = false
             delay(3000)
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf(startId)
@@ -281,6 +300,14 @@ class NfqueueService : Service() {
             stopSelf(startId)
             return@withLock
         }
+
+        // Automatically configure Private DNS (DoT) if enabled and not already
+        // set by the user. Failures surface as a UI warning without blocking NFQUEUE.
+        runCatching {
+            RootDnsManager.applyIfNeeded(this@NfqueueService, _settings)
+        }.onFailure {
+            Log.w(TAG, "Root DNS apply error: ${it.message}")
+        }
         
         val myGen = synchronized(stateLock) {
             val nextGen = ++sessionGeneration
@@ -318,6 +345,13 @@ class NfqueueService : Service() {
         
         // Stop daemon
         DaemonController.stopDaemon()
+
+        // Restore original Private DNS if Netrix was the one that modified it.
+        runCatching {
+            RootDnsManager.restoreIfManaged(this@NfqueueService, _settings, isServiceRunning = false)
+        }.onFailure {
+            Log.w(TAG, "Root DNS restore error: ${it.message}")
+        }
         
         val targetStopId = synchronized(stateLock) {
             _isRunning.value = false
@@ -335,9 +369,9 @@ class NfqueueService : Service() {
         Log.i(TAG, "Settings loaded: method=${_settings.desyncMethod}")
     }
     
-    private suspend fun reloadSettingsInternal() {
+    private suspend fun reloadSettingsInternal() = lifecycleMutex.withLock {
         val myGen = synchronized(stateLock) {
-            if (!_isRunning.value) return
+            if (!_isRunning.value) return@withLock
             sessionGeneration
         }
         loadSettings()
@@ -356,29 +390,44 @@ class NfqueueService : Service() {
         )
         
         val outcome = DaemonController.updateSettingsDetailed(daemonSettings)
-        synchronized(stateLock) {
-            if (!_isRunning.value || sessionGeneration != myGen) return
-            when (outcome) {
-                SettingsUpdateOutcome.APPLIED -> {
-                    _lastError.value = null
-                    Log.i(TAG, "Settings reloaded")
-                    LogManager.i("Root settings reloaded")
-                    updateNotification(getString(R.string.root_bypass_active))
+        val shouldSyncDns = synchronized(stateLock) {
+            if (!_isRunning.value || sessionGeneration != myGen) {
+                false
+            } else {
+                when (outcome) {
+                    SettingsUpdateOutcome.APPLIED -> {
+                        _lastError.value = null
+                        Log.i(TAG, "Settings reloaded")
+                        LogManager.i("Root settings reloaded")
+                        updateNotification(getString(R.string.root_bypass_active))
+                    }
+                    SettingsUpdateOutcome.REJECTED -> {
+                        val errMsg = getString(R.string.root_settings_reload_failed)
+                        _lastError.value = errMsg
+                        Log.e(TAG, "Daemon rejected settings reload; previous daemon settings remain active")
+                        LogManager.e("Root settings reload rejected by daemon")
+                        updateNotification(errMsg)
+                    }
+                    SettingsUpdateOutcome.UNCONFIRMED -> {
+                        val errMsg = getString(R.string.root_settings_reload_unconfirmed)
+                        _lastError.value = errMsg
+                        Log.w(TAG, "Settings reload outcome could not be confirmed due to IPC error")
+                        LogManager.w("Root settings reload could not be confirmed")
+                        updateNotification(errMsg)
+                    }
                 }
-                SettingsUpdateOutcome.REJECTED -> {
-                    val errMsg = getString(R.string.root_settings_reload_failed)
-                    _lastError.value = errMsg
-                    Log.e(TAG, "Daemon rejected settings reload; previous daemon settings remain active")
-                    LogManager.e("Root settings reload rejected by daemon")
-                    updateNotification(errMsg)
+                true
+            }
+        }
+        if (shouldSyncDns) {
+            runCatching {
+                if (_settings.useDoh) {
+                    RootDnsManager.applyIfNeeded(this@NfqueueService, _settings)
+                } else {
+                    RootDnsManager.restoreIfManaged(this@NfqueueService, _settings, isServiceRunning = true)
                 }
-                SettingsUpdateOutcome.UNCONFIRMED -> {
-                    val errMsg = getString(R.string.root_settings_reload_unconfirmed)
-                    _lastError.value = errMsg
-                    Log.w(TAG, "Settings reload outcome could not be confirmed due to IPC error")
-                    LogManager.w("Root settings reload could not be confirmed")
-                    updateNotification(errMsg)
-                }
+            }.onFailure {
+                Log.w(TAG, "Root DNS reload sync error: ${it.message}")
             }
         }
     }
@@ -411,7 +460,16 @@ class NfqueueService : Service() {
                             lifecycleMutex.withLock {
                                 // Daemon stopped unexpectedly
                                 Log.w(TAG, "Daemon stopped unexpectedly")
-                                updateNotification(getString(R.string.root_connection_lost))
+                                val errMsg = getString(R.string.root_connection_lost)
+                                runCatching {
+                                    RootDnsManager.restoreIfManaged(this@NfqueueService, _settings, isServiceRunning = false)
+                                }.onFailure {
+                                    Log.w(TAG, "Root DNS restore error after disconnect: ${it.message}")
+                                }
+                                synchronized(stateLock) {
+                                    _lastError.value = errMsg
+                                }
+                                updateNotification(errMsg)
                                 delay(2000)
                                 val targetStopId = synchronized(stateLock) {
                                     _isRunning.value = false

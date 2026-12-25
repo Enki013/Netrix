@@ -55,7 +55,7 @@ object RootHelper {
     fun isRooted(forceCheck: Boolean = false): Boolean {
         Log.i(TAG, "[DEBUG] isRooted() called, forceCheck=$forceCheck, cached=$rootChecked")
 
-        if (rootChecked && !forceCheck) {
+        if (rootChecked && isRootAvailable && !forceCheck) {
             Log.i(TAG, "[DEBUG] Returning cached result: $isRootAvailable")
             return isRootAvailable
         }
@@ -89,6 +89,11 @@ object RootHelper {
         Log.i(TAG, "[DEBUG] Root status determined: $isRootAvailable")
         return isRootAvailable
     }
+
+    /**
+     * Non-blocking check returning true only if root access was already verified.
+     */
+    fun isRootConfirmed(): Boolean = rootChecked && isRootAvailable
 
     /**
      * Fast non-interactive check: a su binary is present. This does not request

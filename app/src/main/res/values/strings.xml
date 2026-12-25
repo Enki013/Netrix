@@ -155,4 +155,28 @@
     <string name="root_connection_lost">Connection lost</string>
     <string name="root_notification_title">Netrix (Root)</string>
     <string name="root_error_prefix">Error: %s</string>
+    <string name="root_checking">Checking root access…</string>
+
+    <!-- Root Mode - Automatic Private DNS -->
+    <string name="dns_root_auto_title">Auto Private DNS (DoT)</string>
+    <string name="dns_root_auto_desc">Sets Android Private DNS (%s) in Root mode and restores it on stop</string>
+    <string name="root_dns_system_settings_title">System Private DNS</string>
+    <string name="root_dns_system_active">Active: %s</string>
+    <string name="root_dns_system_auto_unprotected">Automatic (not enforced — ISP may block DNS)</string>
+    <string name="root_dns_system_off">Off (ISP DNS active)</string>
+    <string name="root_dns_warning_title">Private DNS Required</string>
+    <string name="root_dns_warning_desc">Root mode needs Private DNS to bypass ISP DNS blocking. Enable automatic DNS or configure Private DNS in Android settings (e.g. dns.adguard-dns.com).</string>
+    <string name="root_dns_failed_title">Auto Private DNS Failed</string>
+    <string name="root_dns_failed_desc">Could not apply Private DNS (%1$s): %2$s. You can set it manually in Android DNS settings.</string>
+    <string name="root_dns_unsupported_title">Private DNS Unsupported</string>
+    <string name="root_dns_unsupported_desc">Android 9 or higher is required for system Private DNS. Use VPN mode if your ISP blocks DNS.</string>
+    <string name="root_dns_active_title">Private DNS Active</string>
+    <string name="root_dns_active_auto_desc">%s • Managed automatically by Netrix (restores on stop)</string>
+    <string name="root_dns_active_user_desc">%s • Using your existing system Private DNS</string>
+    <string name="root_dns_ready_title">Auto Private DNS Ready</string>
+    <string name="root_dns_ready_desc">Private DNS will switch to %s on connect and restore automatically on stop.</string>
+    <string name="root_dns_action_enable_auto">Enable Auto DNS</string>
+    <string name="root_dns_action_open_settings">DNS Settings</string>
+    <string name="root_dns_action_retry">Retry</string>
+    <string name="root_dns_action_restore">Restore</string>
 </resources>

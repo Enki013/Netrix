@@ -155,4 +155,28 @@
     <string name="root_connection_lost">Bağlantı kesildi</string>
     <string name="root_notification_title">Netrix (Root)</string>
     <string name="root_error_prefix">Hata: %s</string>
+    <string name="root_checking">Root erişimi kontrol ediliyor…</string>
+
+    <!-- Root Mode - Automatic Private DNS -->
+    <string name="dns_root_auto_title">Otomatik Özel DNS (DoT)</string>
+    <string name="dns_root_auto_desc">Root modunda Özel DNS\'i (%s) otomatik ayarlar, durdurunca geri yükler</string>
+    <string name="root_dns_system_settings_title">Sistem Özel DNS Ayarı</string>
+    <string name="root_dns_system_active">Aktif: %s</string>
+    <string name="root_dns_system_auto_unprotected">Otomatik (zorunlu değil — ISS DNS engelleyebilir)</string>
+    <string name="root_dns_system_off">Kapalı (ISS DNS aktif)</string>
+    <string name="root_dns_warning_title">Özel DNS Gerekli</string>
+    <string name="root_dns_warning_desc">Root modunda ISS DNS engellemesini aşmak için Özel DNS gereklidir. Otomatik DNS\'i açın veya sistem ayarlarından Özel DNS tanımlayın (örn. dns.adguard-dns.com).</string>
+    <string name="root_dns_failed_title">Otomatik Özel DNS Ayarlanamadı</string>
+    <string name="root_dns_failed_desc">Özel DNS (%1$s) otomatik ayarlanamadı: %2$s. Sistem ayarlarından manuel olarak tanımlayabilirsiniz.</string>
+    <string name="root_dns_unsupported_title">Özel DNS Desteklenmiyor</string>
+    <string name="root_dns_unsupported_desc">Sistem Özel DNS\'i için Android 9 veya üzeri gerekir. ISS DNS engeli varsa VPN modunu kullanın.</string>
+    <string name="root_dns_active_title">Özel DNS Aktif</string>
+    <string name="root_dns_active_auto_desc">%s • Netrix tarafından otomatik yönetiliyor (durdurunca geri yüklenir)</string>
+    <string name="root_dns_active_user_desc">%s • Mevcut sistem Özel DNS ayarınız korunuyor</string>
+    <string name="root_dns_ready_title">Otomatik Özel DNS Hazır</string>
+    <string name="root_dns_ready_desc">Bağlandığınızda Özel DNS otomatik olarak %s yapılacak, durdurunca eski haline dönecektir.</string>
+    <string name="root_dns_action_enable_auto">Otomatik Aç</string>
+    <string name="root_dns_action_open_settings">DNS Ayarları</string>
+    <string name="root_dns_action_retry">Tekrar Dene</string>
+    <string name="root_dns_action_restore">Geri Yükle</string>
 </resources>

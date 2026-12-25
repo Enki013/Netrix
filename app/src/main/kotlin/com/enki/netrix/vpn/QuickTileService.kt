@@ -9,6 +9,8 @@ import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.widget.Toast
 import com.enki.netrix.MainActivity
+import com.enki.netrix.data.SettingsRepository
+import com.enki.netrix.native.NfqueueService
 
 class QuickTileService : TileService() {
 
@@ -22,6 +24,27 @@ class QuickTileService : TileService() {
         super.onClick()
         
         try {
+            val useRootMode = SettingsRepository.currentSettings.useRootMode
+            if (useRootMode) {
+                val wasRunning = NfqueueService.isRunning.value
+                if (wasRunning) {
+                    NfqueueService.stop(this)
+                } else {
+                    NfqueueService.clearLastError()
+                    NfqueueService.start(this)
+                }
+
+                qsTile?.let { tile ->
+                    tile.state = if (wasRunning) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+                    tile.updateTile()
+                }
+
+                val handler = android.os.Handler(android.os.Looper.getMainLooper())
+                handler.postDelayed({ updateTileState() }, 1000)
+                handler.postDelayed({ updateTileState() }, 3000)
+                return
+            }
+
             // Check if VPN permission is granted
             val prepare = VpnService.prepare(this)
             if (prepare != null) {
@@ -44,9 +67,12 @@ class QuickTileService : TileService() {
                 return
             }
 
-            if (BypassVpnService.isRunning.value) {
+            val wasRunning = BypassVpnService.isRunning.value
+            if (wasRunning) {
                 // If running, STOP
-                val intent = Intent(this, BypassVpnService::class.java).apply { action = "STOP" }
+                val intent = Intent(this, BypassVpnService::class.java).apply {
+                    action = BypassVpnService.ACTION_STOP
+                }
                 startService(intent)
             } else {
                 // If stopped, START
@@ -62,7 +88,7 @@ class QuickTileService : TileService() {
             // Temporarily update state (let UI respond until service starts)
             val tile = qsTile
             if (tile != null) {
-                tile.state = if (BypassVpnService.isRunning.value) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
+                tile.state = if (wasRunning) Tile.STATE_INACTIVE else Tile.STATE_ACTIVE
                 tile.updateTile()
             }
             
@@ -78,7 +104,11 @@ class QuickTileService : TileService() {
 
     private fun updateTileState() {
         val tile = qsTile ?: return
-        val isRunning = BypassVpnService.isRunning.value
+        val isRunning = if (SettingsRepository.currentSettings.useRootMode) {
+            NfqueueService.isRunning.value
+        } else {
+            BypassVpnService.isRunning.value
+        }
         
         tile.state = if (isRunning) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         

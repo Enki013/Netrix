@@ -9,11 +9,16 @@ import androidx.compose.animation.*
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Article
 import androidx.compose.material.icons.filled.Article
+import androidx.compose.material.icons.filled.Dns
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -26,15 +31,22 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.enki.netrix.R
 import com.enki.netrix.data.DpiSettings
 import com.enki.netrix.data.SettingsRepository
 import com.enki.netrix.data.VpnState
 import com.enki.netrix.native.NfqueueService
+import com.enki.netrix.native.RootDnsManager
+import com.enki.netrix.native.RootDnsStatus
 import com.enki.netrix.ui.components.ConnectionStatusCard
 import com.enki.netrix.ui.components.VpnConnectionButton
 import com.enki.netrix.vpn.BypassVpnService
 import com.enki.netrix.vpn.LogManager
+import kotlinx.coroutines.launch
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun HomeScreen(
@@ -42,6 +54,8 @@ fun HomeScreen(
     onNavigateToLogs: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
     
     // Settings
     val settings by SettingsRepository.settings.collectAsState(initial = DpiSettings())
@@ -50,6 +64,8 @@ fun HomeScreen(
     // Track VPN/NFQUEUE status in real-time
     val isVpnRunning by BypassVpnService.isRunning.collectAsState()
     val isNfqueueRunning by NfqueueService.isRunning.collectAsState()
+    val rootLastError by NfqueueService.lastError.collectAsState()
+    val rootDnsStatus by RootDnsManager.status.collectAsState()
     
     // Aktif servis durumu
     val isServiceRunning = if (useRootMode) isNfqueueRunning else isVpnRunning
@@ -59,7 +75,30 @@ fun HomeScreen(
     val vpnState = when {
         isConnecting && !isServiceRunning -> VpnState.CONNECTING
         isServiceRunning -> VpnState.CONNECTED
+        useRootMode && rootLastError != null -> VpnState.ERROR
         else -> VpnState.DISCONNECTED
+    }
+
+    LaunchedEffect(useRootMode, settings.useDoh, settings.customDnsEnabled, settings.customDns, isNfqueueRunning) {
+        if (useRootMode) {
+            RootDnsManager.refreshStatus(context, settings, isNfqueueRunning)
+        }
+    }
+
+    DisposableEffect(lifecycleOwner, useRootMode, settings, isNfqueueRunning) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME && useRootMode) {
+                RootDnsManager.refreshStatus(context, settings, isNfqueueRunning)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    LaunchedEffect(rootLastError, useRootMode) {
+        if (useRootMode && rootLastError != null) {
+            isConnecting = false
+        }
     }
     
     // Clear connecting flag when service connects or when startup fails to report
@@ -69,7 +108,7 @@ fun HomeScreen(
         if (isServiceRunning) {
             isConnecting = false
         } else if (isConnecting) {
-            kotlinx.coroutines.delay(if (useRootMode) 3500L else 8000L)
+            kotlinx.coroutines.delay(if (useRootMode) 10000L else 8000L)
             if (!isServiceRunning) {
                 isConnecting = false
             }
@@ -146,6 +185,7 @@ fun HomeScreen(
                             if (useRootMode) {
                                 // Root mode: NFQUEUE kullan. Root permission is requested
                                 // asynchronously inside NfqueueService to avoid blocking UI.
+                                NfqueueService.clearLastError()
                                 isConnecting = true
                                 NfqueueService.start(context)
                             } else {
@@ -200,10 +240,14 @@ fun HomeScreen(
                     VpnState.CONNECTED -> if (useRootMode) stringResource(R.string.vpn_connected_root_subtitle) else stringResource(R.string.vpn_connected_subtitle)
                     VpnState.CONNECTING -> stringResource(R.string.vpn_connecting_subtitle)
                     VpnState.DISCONNECTED -> stringResource(R.string.vpn_disconnected_subtitle)
-                    VpnState.ERROR -> stringResource(R.string.vpn_error_subtitle)
+                    VpnState.ERROR -> if (useRootMode && rootLastError != null) rootLastError!! else stringResource(R.string.vpn_error_subtitle)
                 },
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (vpnState == VpnState.ERROR && useRootMode && rootLastError != null) {
+                    MaterialTheme.colorScheme.error
+                } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                },
                 textAlign = TextAlign.Center
             )
             
@@ -216,6 +260,42 @@ fun HomeScreen(
                 bytesOut = bytesOut,
                 rootMode = useRootMode
             )
+
+            if (useRootMode) {
+                Spacer(modifier = Modifier.height(16.dp))
+                RootDnsStatusCard(
+                    status = rootDnsStatus,
+                    isServiceRunning = isNfqueueRunning,
+                    onEnableAutoDns = {
+                        val updated = settings.copy(useDoh = true)
+                        scope.launch {
+                            SettingsRepository.updateSettings(updated)
+                            if (isNfqueueRunning) {
+                                NfqueueService.reloadSettings(context)
+                            } else {
+                                RootDnsManager.refreshStatus(context, updated, isServiceRunning = false)
+                            }
+                        }
+                    },
+                    onRetryApply = {
+                        if (isNfqueueRunning) {
+                            NfqueueService.reloadSettings(context)
+                        } else {
+                            scope.launch {
+                                RootDnsManager.applyIfNeeded(context, settings)
+                            }
+                        }
+                    },
+                    onRestoreBackup = {
+                        scope.launch {
+                            RootDnsManager.restoreIfManaged(context, settings, isServiceRunning = false)
+                        }
+                    },
+                    onOpenSystemSettings = {
+                        RootDnsManager.openSystemDnsSettings(context)
+                    }
+                )
+            }
             
             Spacer(modifier = Modifier.height(24.dp))
             
@@ -252,6 +332,142 @@ fun HomeScreen(
             }
             
             Spacer(modifier = Modifier.height(24.dp))
+        }
+    }
+}
+
+@Composable
+private fun RootDnsStatusCard(
+    status: RootDnsStatus,
+    isServiceRunning: Boolean,
+    onEnableAutoDns: () -> Unit,
+    onRetryApply: () -> Unit,
+    onRestoreBackup: () -> Unit,
+    onOpenSystemSettings: () -> Unit
+) {
+    val isWarning = status is RootDnsStatus.WarningNotProtected ||
+        status is RootDnsStatus.ApplyFailed ||
+        status is RootDnsStatus.UnsupportedAndroidVersion
+
+    val containerColor = when {
+        isWarning -> MaterialTheme.colorScheme.errorContainer
+        status is RootDnsStatus.AutoManaged -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.6f)
+        status is RootDnsStatus.UserConfigured -> MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)
+        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f)
+    }
+
+    val contentColor = if (isWarning) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.onSurface
+    }
+
+    val icon = when (status) {
+        is RootDnsStatus.WarningNotProtected,
+        is RootDnsStatus.ApplyFailed,
+        is RootDnsStatus.UnsupportedAndroidVersion -> Icons.Default.Warning
+        is RootDnsStatus.AutoManaged -> Icons.Default.Lock
+        is RootDnsStatus.UserConfigured -> Icons.Default.VerifiedUser
+        is RootDnsStatus.ReadyAutoOnConnect -> Icons.Default.Dns
+    }
+
+    val iconTint = if (isWarning) {
+        MaterialTheme.colorScheme.onErrorContainer
+    } else {
+        MaterialTheme.colorScheme.primary
+    }
+
+    val title = when (status) {
+        is RootDnsStatus.WarningNotProtected -> stringResource(R.string.root_dns_warning_title)
+        is RootDnsStatus.ApplyFailed -> stringResource(R.string.root_dns_failed_title)
+        is RootDnsStatus.UnsupportedAndroidVersion -> stringResource(R.string.root_dns_unsupported_title)
+        is RootDnsStatus.AutoManaged,
+        is RootDnsStatus.UserConfigured -> stringResource(R.string.root_dns_active_title)
+        is RootDnsStatus.ReadyAutoOnConnect -> stringResource(R.string.root_dns_ready_title)
+    }
+
+    val description = when (status) {
+        is RootDnsStatus.WarningNotProtected -> stringResource(R.string.root_dns_warning_desc)
+        is RootDnsStatus.ApplyFailed -> stringResource(R.string.root_dns_failed_desc, status.targetHostname, status.reason)
+        is RootDnsStatus.UnsupportedAndroidVersion -> stringResource(R.string.root_dns_unsupported_desc)
+        is RootDnsStatus.AutoManaged -> stringResource(R.string.root_dns_active_auto_desc, status.hostname)
+        is RootDnsStatus.UserConfigured -> stringResource(R.string.root_dns_active_user_desc, status.hostname)
+        is RootDnsStatus.ReadyAutoOnConnect -> stringResource(R.string.root_dns_ready_desc, status.targetHostname)
+    }
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(containerColor = containerColor)
+    ) {
+        Row(
+            modifier = Modifier.padding(16.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = iconTint
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = contentColor
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = description,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (isWarning) contentColor else MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                when (status) {
+                    is RootDnsStatus.WarningNotProtected -> {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = onEnableAutoDns) {
+                                Text(stringResource(R.string.root_dns_action_enable_auto))
+                            }
+                            OutlinedButton(onClick = onOpenSystemSettings) {
+                                Text(stringResource(R.string.root_dns_action_open_settings))
+                            }
+                        }
+                    }
+                    is RootDnsStatus.ApplyFailed -> {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(onClick = onRetryApply) {
+                                Text(stringResource(R.string.root_dns_action_retry))
+                            }
+                            OutlinedButton(onClick = onOpenSystemSettings) {
+                                Text(stringResource(R.string.root_dns_action_open_settings))
+                            }
+                        }
+                    }
+                    is RootDnsStatus.AutoManaged -> {
+                        if (!isServiceRunning) {
+                            Spacer(modifier = Modifier.height(8.dp))
+                            TextButton(onClick = onRestoreBackup) {
+                                Text(stringResource(R.string.root_dns_action_restore))
+                            }
+                        }
+                    }
+                    is RootDnsStatus.ReadyAutoOnConnect -> {
+                        Spacer(modifier = Modifier.height(4.dp))
+                        TextButton(
+                            onClick = onOpenSystemSettings,
+                            contentPadding = PaddingValues(0.dp)
+                        ) {
+                            Text(stringResource(R.string.root_dns_action_open_settings))
+                        }
+                    }
+                    is RootDnsStatus.UserConfigured,
+                    is RootDnsStatus.UnsupportedAndroidVersion -> Unit
+                }
+            }
         }
     }
 }
