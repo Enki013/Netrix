@@ -118,6 +118,10 @@ fun WhitelistScreen(
         }
     ) { paddingValues ->
         
+        val loadValidation = remember(settings.whitelist) {
+            DomainMatcher.validateStoredWhitelist(settings.whitelist)
+        }
+
         LazyColumn(
             modifier = Modifier
                 .fillMaxSize()
@@ -125,6 +129,35 @@ fun WhitelistScreen(
             contentPadding = PaddingValues(16.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp) 
         ) {
+            if (!loadValidation.isValid) {
+                item {
+                    Card(
+                        shape = RoundedCornerShape(16.dp),
+                        colors = CardDefaults.cardColors(
+                            containerColor = MaterialTheme.colorScheme.errorContainer
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (loadValidation.tooManyEntries) {
+                                Text(
+                                    text = stringResource(R.string.whitelist_warning_too_many),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                            if (loadValidation.invalidEntryCount > 0) {
+                                Text(
+                                    text = stringResource(R.string.whitelist_warning_invalid),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onErrorContainer
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             item {
                 AddSiteCard(onClick = {
                     domainToEdit = null

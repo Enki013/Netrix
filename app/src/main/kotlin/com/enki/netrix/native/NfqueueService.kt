@@ -108,8 +108,11 @@ class NfqueueService : Service() {
         }
     }
     
+    private val stateLock = Any()
+    private var sessionGeneration = 0L
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var statusJob: Job? = null
+    private var reloadJob: Job? = null
     
     override fun onCreate() {
         super.onCreate()
@@ -131,8 +134,11 @@ class NfqueueService : Service() {
                 START_NOT_STICKY
             }
             ACTION_RELOAD_SETTINGS -> {
-                serviceScope.launch {
-                    reloadSettingsInternal()
+                synchronized(stateLock) {
+                    reloadJob?.cancel()
+                    reloadJob = serviceScope.launch {
+                        reloadSettingsInternal()
+                    }
                 }
                 START_STICKY
             }
@@ -143,6 +149,16 @@ class NfqueueService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     
     override fun onDestroy() {
+        synchronized(stateLock) {
+            sessionGeneration++
+            _isRunning.value = false
+            _lastError.value = null
+            reloadJob?.cancel()
+            reloadJob = null
+            statusJob?.cancel()
+            statusJob = null
+        }
+        serviceScope.cancel()
         runBlocking(Dispatchers.IO) {
             withTimeoutOrNull(3_000) {
                 // Always attempt daemon cleanup on service teardown, even if the
@@ -151,7 +167,6 @@ class NfqueueService : Service() {
                 runCatching { DaemonController.stopDaemon() }
             }
         }
-        serviceScope.cancel()
         super.onDestroy()
     }
     
@@ -246,24 +261,30 @@ class NfqueueService : Service() {
             Log.e(TAG, "[DEBUG] FAILED: NFQUEUE start failed!")
             LogManager.e("NFQUEUE start failed")
             val errMsg = getString(R.string.root_nfqueue_failed)
-            _lastError.value = errMsg
+            synchronized(stateLock) {
+                _lastError.value = errMsg
+                _isRunning.value = false
+            }
             updateNotification(errMsg)
             delay(2000)
             DaemonController.stopDaemon()
-            _isRunning.value = false
             stopSelf()
             return
         }
         
-        _lastError.value = null
-        _isRunning.value = true
-        _stats.value = RootStats(running = true)
+        val myGen = synchronized(stateLock) {
+            val nextGen = ++sessionGeneration
+            _lastError.value = null
+            _isRunning.value = true
+            _stats.value = RootStats(running = true)
+            nextGen
+        }
         Log.i(TAG, "[DEBUG] Step 7: SUCCESS! NFQUEUE is now running")
         LogManager.i("NFQUEUE started (daemon mode)")
         updateNotification(getString(R.string.root_bypass_active))
         
         // Start status monitoring
-        startStatusMonitoring()
+        startStatusMonitoring(myGen)
         
         Log.i(TAG, "[DEBUG] ========== NFQUEUE SERVICE STARTED ==========")
     }
@@ -271,9 +292,15 @@ class NfqueueService : Service() {
     private suspend fun stopNfqueue() {
         Log.i(TAG, "Stopping NFQUEUE service...")
         
-        // Stop status monitoring
-        statusJob?.cancel()
-        statusJob = null
+        synchronized(stateLock) {
+            sessionGeneration++
+            _isRunning.value = false
+            _lastError.value = null
+            reloadJob?.cancel()
+            reloadJob = null
+            statusJob?.cancel()
+            statusJob = null
+        }
         
         // Stop NFQUEUE via daemon
         DaemonController.stopNfqueue()
@@ -281,9 +308,11 @@ class NfqueueService : Service() {
         // Stop daemon
         DaemonController.stopDaemon()
         
-        _lastError.value = null
-        _isRunning.value = false
-        _stats.value = RootStats()
+        synchronized(stateLock) {
+            if (!_isRunning.value) {
+                _stats.value = RootStats()
+            }
+        }
         LogManager.i("NFQUEUE stopped")
         
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -296,6 +325,10 @@ class NfqueueService : Service() {
     }
     
     private suspend fun reloadSettingsInternal() {
+        val myGen = synchronized(stateLock) {
+            if (!_isRunning.value) return
+            sessionGeneration
+        }
         loadSettings()
         
         val daemonSettings = NfqueueSettings(
@@ -311,38 +344,66 @@ class NfqueueService : Service() {
             whitelist = _settings.whitelist
         )
         
-        val updated = DaemonController.updateSettings(daemonSettings)
-        if (updated) {
-            _lastError.value = null
-            Log.i(TAG, "Settings reloaded")
-            LogManager.i("Root settings reloaded")
-            updateNotification(getString(R.string.root_bypass_active))
-        } else {
-            val errMsg = getString(R.string.root_settings_reload_failed)
-            _lastError.value = errMsg
-            Log.e(TAG, "Failed to reload settings on daemon; previous daemon settings remain active")
-            LogManager.e("Root settings reload rejected by daemon")
-            updateNotification(errMsg)
+        val outcome = DaemonController.updateSettingsDetailed(daemonSettings)
+        synchronized(stateLock) {
+            if (!_isRunning.value || sessionGeneration != myGen) return
+            when (outcome) {
+                SettingsUpdateOutcome.APPLIED -> {
+                    _lastError.value = null
+                    Log.i(TAG, "Settings reloaded")
+                    LogManager.i("Root settings reloaded")
+                    updateNotification(getString(R.string.root_bypass_active))
+                }
+                SettingsUpdateOutcome.REJECTED -> {
+                    val errMsg = getString(R.string.root_settings_reload_failed)
+                    _lastError.value = errMsg
+                    Log.e(TAG, "Daemon rejected settings reload; previous daemon settings remain active")
+                    LogManager.e("Root settings reload rejected by daemon")
+                    updateNotification(errMsg)
+                }
+                SettingsUpdateOutcome.UNCONFIRMED -> {
+                    val errMsg = getString(R.string.root_settings_reload_unconfirmed)
+                    _lastError.value = errMsg
+                    Log.w(TAG, "Settings reload outcome could not be confirmed due to IPC error")
+                    LogManager.w("Root settings reload could not be confirmed")
+                    updateNotification(errMsg)
+                }
+            }
         }
     }
     
-    private fun startStatusMonitoring() {
+    private fun startStatusMonitoring(expectedGen: Long) {
         statusJob = serviceScope.launch {
-            while (_isRunning.value) {
+            while (synchronized(stateLock) { _isRunning.value && sessionGeneration == expectedGen }) {
                 try {
                     val status = DaemonController.getStatus()
-                    _stats.value = RootStats(
-                        running = status.running,
-                        packetsTotal = status.packetsTotal,
-                        packetsBypassed = status.packetsBypassed
-                    )
-                    if (!status.running && _isRunning.value) {
-                        // Daemon stopped unexpectedly
-                        Log.w(TAG, "Daemon stopped unexpectedly")
-                        _isRunning.value = false
-                        updateNotification(getString(R.string.root_connection_lost))
-                        delay(2000)
-                        stopSelf()
+                    synchronized(stateLock) {
+                        if (!_isRunning.value || sessionGeneration != expectedGen) return@launch
+                        _stats.value = RootStats(
+                            running = status.running,
+                            packetsTotal = status.packetsTotal,
+                            packetsBypassed = status.packetsBypassed
+                        )
+                    }
+                    if (!status.running) {
+                        val shouldNotify = synchronized(stateLock) {
+                            if (!_isRunning.value || sessionGeneration != expectedGen) {
+                                false
+                            } else {
+                                sessionGeneration++
+                                _isRunning.value = false
+                                reloadJob?.cancel()
+                                reloadJob = null
+                                true
+                            }
+                        }
+                        if (shouldNotify) {
+                            // Daemon stopped unexpectedly
+                            Log.w(TAG, "Daemon stopped unexpectedly")
+                            updateNotification(getString(R.string.root_connection_lost))
+                            delay(2000)
+                            stopSelf()
+                        }
                         break
                     }
                 } catch (e: Exception) {

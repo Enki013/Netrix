@@ -396,23 +396,30 @@ object DaemonController {
     }
 
     /**
-     * Update settings
+     * Update settings and distinguish daemon rejection from transport failure.
      */
-    suspend fun updateSettings(settings: NfqueueSettings): Boolean = withContext(Dispatchers.IO) {
+    suspend fun updateSettingsDetailed(settings: NfqueueSettings): SettingsUpdateOutcome = withContext(Dispatchers.IO) {
         try {
             val settingsJson = settings.toJson()
             val response = sendCommand("""{"cmd":"settings","settings":$settingsJson}""")
             val json = JSONObject(response)
-            val ok = json.optString("status") == "ok"
-            if (!ok) {
+            if (json.optString("status") == "ok") {
+                SettingsUpdateOutcome.APPLIED
+            } else {
                 Log.e(TAG, "Failed to update settings: ${json.optString("message")}")
+                SettingsUpdateOutcome.REJECTED
             }
-            ok
         } catch (e: Exception) {
-            Log.e(TAG, "Error updating settings: ${e.message}")
-            false
+            Log.e(TAG, "Error updating settings (outcome unconfirmed): ${e.message}")
+            SettingsUpdateOutcome.UNCONFIRMED
         }
     }
+
+    /**
+     * Update settings
+     */
+    suspend fun updateSettings(settings: NfqueueSettings): Boolean =
+        updateSettingsDetailed(settings) == SettingsUpdateOutcome.APPLIED
 
     /**
      * Get daemon status
@@ -545,6 +552,12 @@ data class NfqueueSettings(
         }
         return sb.toString()
     }
+}
+
+enum class SettingsUpdateOutcome {
+    APPLIED,
+    REJECTED,
+    UNCONFIRMED
 }
 
 /**

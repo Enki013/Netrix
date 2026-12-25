@@ -124,6 +124,8 @@
     <string name="whitelist_error_too_long">Alan adı en fazla 255 bayt olabilir</string>
     <string name="whitelist_error_too_many">Beyaz liste sınırına ulaşıldı (en fazla 4096 kayıt)</string>
     <string name="whitelist_error_invalid">Alan adı boşluk veya kontrol karakteri içeremez</string>
+    <string name="whitelist_warning_too_many">Kayıtlı beyaz liste 4096 sınırı aşıyor; Root modu için fazla kayıtları silin</string>
+    <string name="whitelist_warning_invalid">Kayıtlı beyaz listede geçersiz veya 255 bayttan uzun kayıtlar var; düzenleyin veya silin</string>
     
     <!-- Log Screen -->
     <string name="log_title">Log Kayıtları</string>
@@ -146,6 +148,7 @@
     <string name="root_nfqueue_starting">NFQUEUE başlatılıyor…</string>
     <string name="root_nfqueue_failed">NFQUEUE başlatılamadı</string>
     <string name="root_settings_reload_failed">Ayar yenilemesi daemon tarafından reddedildi</string>
+    <string name="root_settings_reload_unconfirmed">Ayar yenilemesi doğrulanamadı</string>
     <string name="root_bypass_active">DPI bypass aktif - kernel modu</string>
     <string name="root_connection_lost">Bağlantı kesildi</string>
     <string name="root_notification_title">Netrix (Root)</string>

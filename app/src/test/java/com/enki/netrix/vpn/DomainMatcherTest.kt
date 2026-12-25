@@ -65,10 +65,36 @@ class DomainMatcherTest {
                 isEditingExisting = true
             )
         )
+    }
 
-        val cleaned = DomainMatcher.sanitizeWhitelistSet(
-            setOf("https://www.ok.example.com/x.", tooLong256, "bad host.com", "", multiByteTooLong, "ok.example.com")
-        )
-        assertEquals(setOf("ok.example.com"), cleaned)
+    @Test
+    fun validateStoredWhitelistPreservesScopeAndReportsIssues() {
+        // Scope preservation: WWW.example.com must remain valid as-is and NOT widen to example.com.
+        assertTrue(DomainMatcher.isValidStoredWhitelistEntry("WWW.example.com"))
+        assertTrue(DomainMatcher.isValidStoredWhitelistEntry("www.example.com"))
+        assertFalse(DomainMatcher.isWhitelisted("example.com", setOf("WWW.example.com")))
+        assertTrue(DomainMatcher.isWhitelisted("www.example.com", setOf("WWW.example.com")))
+
+        val validResult = DomainMatcher.validateStoredWhitelist(setOf("WWW.example.com", "example.org"))
+        assertTrue(validResult.isValid)
+        assertFalse(validResult.tooManyEntries)
+        assertEquals(0, validResult.invalidEntryCount)
+
+        // Reports >4096 entries and invalid entries without mutating/truncating the set.
+        val tooLong256 = "a".repeat(256)
+        val multiByteTooLong = "ü".repeat(130)
+        val invalidSet = setOf("ok.example.com", tooLong256, "bad host.com", "", multiByteTooLong)
+        val invalidResult = DomainMatcher.validateStoredWhitelist(invalidSet)
+        assertFalse(invalidResult.isValid)
+        assertFalse(invalidResult.tooManyEntries)
+        assertEquals(4, invalidResult.invalidEntryCount)
+        assertEquals(5, invalidSet.size)
+
+        val oversizedSet = (0..DomainMatcher.MAX_WHITELIST_ENTRIES).map { "h$it.example.com" }.toSet()
+        val oversizedResult = DomainMatcher.validateStoredWhitelist(oversizedSet)
+        assertFalse(oversizedResult.isValid)
+        assertTrue(oversizedResult.tooManyEntries)
+        assertEquals(0, oversizedResult.invalidEntryCount)
+        assertEquals(DomainMatcher.MAX_WHITELIST_ENTRIES + 1, oversizedSet.size)
     }
 }

@@ -128,10 +128,17 @@ class BypassVpnService : VpnService() {
                 customDns2 = prefs.getString("dns2", "94.140.15.15") ?: "94.140.15.15",
                 blockQuic = prefs.getBoolean("block_quic", true),
                 enableLogs = prefs.getBoolean("logs", true),
-                whitelist = DomainMatcher.sanitizeWhitelistSet(
-                    prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
-                        ?: DpiSettings.DEFAULT_WHITELIST
-                )
+                whitelist = (prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
+                    ?.toSet()
+                    ?: DpiSettings.DEFAULT_WHITELIST).also { loadedWhitelist ->
+                    val validation = DomainMatcher.validateStoredWhitelist(loadedWhitelist)
+                    if (!validation.isValid) {
+                        Log.w(
+                            TAG,
+                            "Saved whitelist validation warning: tooMany=${validation.tooManyEntries}, invalid=${validation.invalidEntryCount}"
+                        )
+                    }
+                }
             )
             Log.i(TAG, "Settings loaded manually")
         } catch (e: Exception) {
@@ -247,7 +254,7 @@ class BypassVpnService : VpnService() {
 
                 if (vpnInterface == null) {
                     Log.e(TAG, "Failed to establish VPN")
-                    stopSelf()
+                    stopVpn(expectedGeneration = myGeneration)
                     return
                 }
 
@@ -378,10 +385,10 @@ class BypassVpnService : VpnService() {
 
             // Don't run again if already stopped (prevent duplicate logs)
             if (!running && vpnInterface == null && tunWriter == null) {
-                if (expectedGeneration == null) {
-                    _isRunning.value = false
-                    if (lastStartId > 0) stopSelf(lastStartId) else stopSelf()
-                }
+                sessionGeneration++
+                _isRunning.value = false
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                if (lastStartId > 0) stopSelf(lastStartId) else stopSelf()
                 return
             }
 

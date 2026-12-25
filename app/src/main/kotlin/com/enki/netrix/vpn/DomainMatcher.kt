@@ -49,17 +49,30 @@ object DomainMatcher {
         return null
     }
 
-    fun sanitizeWhitelistSet(entries: Set<String>): Set<String> {
-        val sanitized = LinkedHashSet<String>()
-        for (raw in entries) {
-            if (sanitized.size >= MAX_WHITELIST_ENTRIES) break
-            val entry = sanitizeWhitelistEntry(raw)
-            if (entry.isEmpty()) continue
-            if (entry.any { it.isWhitespace() || it < ' ' }) continue
-            if (entry.toByteArray(Charsets.UTF_8).size > MAX_WHITELIST_ENTRY_BYTES) continue
-            sanitized.add(entry)
-        }
-        return sanitized
+    data class WhitelistLoadValidation(
+        val tooManyEntries: Boolean = false,
+        val invalidEntryCount: Int = 0
+    ) {
+        val isValid: Boolean get() = !tooManyEntries && invalidEntryCount == 0
+    }
+
+    /**
+     * Validates an already-persisted whitelist entry without stripping URL prefixes
+     * or `www.`, preserving the exact match scope saved by the user.
+     */
+    fun isValidStoredWhitelistEntry(raw: String): Boolean {
+        val normalized = raw.trim().trimEnd('.')
+        if (normalized.isEmpty()) return false
+        if (normalized.any { it.isWhitespace() || it < ' ' }) return false
+        return normalized.toByteArray(Charsets.UTF_8).size <= MAX_WHITELIST_ENTRY_BYTES
+    }
+
+    fun validateStoredWhitelist(entries: Set<String>): WhitelistLoadValidation {
+        val invalidCount = entries.count { !isValidStoredWhitelistEntry(it) }
+        return WhitelistLoadValidation(
+            tooManyEntries = entries.size > MAX_WHITELIST_ENTRIES,
+            invalidEntryCount = invalidCount
+        )
     }
 
     fun isWhitelisted(host: String?, whitelist: Set<String>): Boolean {

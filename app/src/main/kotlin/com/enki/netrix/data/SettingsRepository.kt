@@ -3,8 +3,10 @@ package com.enki.netrix.data
 import android.content.Context
 import android.content.SharedPreferences
 import com.enki.netrix.vpn.DomainMatcher
+import com.enki.netrix.vpn.LogManager
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
@@ -15,9 +17,11 @@ object SettingsRepository {
     
     private lateinit var prefs: SharedPreferences
     private val _settings = MutableStateFlow(DpiSettings())
+    private val _whitelistValidation = MutableStateFlow(DomainMatcher.WhitelistLoadValidation())
     
     val settings: Flow<DpiSettings> = _settings.asStateFlow()
     val currentSettings: DpiSettings get() = _settings.value
+    val whitelistValidation: StateFlow<DomainMatcher.WhitelistLoadValidation> = _whitelistValidation.asStateFlow()
     
     /**
      * Initializes the repository. Should be called in Application.onCreate.
@@ -39,16 +43,23 @@ object SettingsRepository {
         } else {
             DesyncMethod.fromVpnPreference(prefs.getString("desync_method", DesyncMethod.TLS_RECORD_SPLIT.name))
         }
+        val storedWhitelist = prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
+            ?.toSet()
+            ?: DpiSettings.DEFAULT_WHITELIST
+        val validation = DomainMatcher.validateStoredWhitelist(storedWhitelist)
+        _whitelistValidation.value = validation
+        if (!validation.isValid) {
+            LogManager.w(
+                "Saved whitelist validation warning: tooMany=${validation.tooManyEntries}, invalid=${validation.invalidEntryCount}"
+            )
+        }
 
         return DpiSettings(
             appTheme = try {
                 AppTheme.valueOf(prefs.getString("app_theme", "SYSTEM") ?: "SYSTEM")
             } catch (e: Exception) { AppTheme.SYSTEM },
 
-            whitelist = DomainMatcher.sanitizeWhitelistSet(
-                prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
-                    ?: DpiSettings.DEFAULT_WHITELIST
-            ),
+            whitelist = storedWhitelist,
 
             bufferSize = prefs.getInt("buffer_size", 32768),
             tcpFastOpen = prefs.getBoolean("tcp_fast_open", false),
@@ -105,6 +116,7 @@ object SettingsRepository {
             putString("bypass_mode", settings.bypassMode.name)
             apply()
         }
+        _whitelistValidation.value = DomainMatcher.validateStoredWhitelist(settings.whitelist)
         _settings.value = settings
     }
 }
