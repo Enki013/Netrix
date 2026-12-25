@@ -195,4 +195,31 @@ class DpiBypassTest {
         assertEquals(1, out.chunks.size)
         assertContentEquals(hello, out.combined())
     }
+
+    @Test
+    fun detectsIncompleteHttpRequestPrefixesForReassembly() {
+        val part1 = "GET /split HTTP/1.".toByteArray(Charsets.ISO_8859_1)
+        val part2 = "1\r\nHost: blocked.example.com\r\n\r\n".toByteArray(Charsets.ISO_8859_1)
+        assertTrue(DpiBypass.isIncompleteHttpRequestPrefix(part1))
+        assertTrue(DpiBypass.isIncompleteHttpRequestPrefix("PROP".toByteArray(Charsets.ISO_8859_1)))
+        assertTrue(DpiBypass.isIncompleteHttpRequestPrefix("GET / HTTP/1.1\r\n".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(DpiBypass.isIncompleteHttpRequestPrefix("GET / HTTP/1.1\r\nHost: example.com\r\n".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(DpiBypass.isIncompleteHttpRequestPrefix("SSH-2.0-OpenSSH_9.0\r\n".toByteArray(Charsets.ISO_8859_1)))
+        assertFalse(DpiBypass.isIncompleteHttpRequestPrefix(TlsParserTest.buildClientHello("example.com")))
+
+        val combined = part1 + part2
+        assertFalse(DpiBypass.isIncompleteHttpRequestPrefix(combined))
+        val out = RecordingOutputStream()
+        val settings = DpiSettings(
+            desyncMethod = DesyncMethod.SPLIT,
+            desyncHttp = true,
+            mixHostCase = true,
+            splitDelay = 0L
+        )
+        assertTrue(DpiBypass(settings, sleeper = {}).sendWithBypass(out, combined, isHttps = false))
+        assertEquals(2, out.chunks.size)
+        assertTrue(String(out.combined(), Charsets.ISO_8859_1).contains("hoSt: blocked.example.com"))
+        assertFalse(String(out.chunks[0], Charsets.ISO_8859_1).contains("blocked.example.com"))
+        assertFalse(String(out.chunks[1], Charsets.ISO_8859_1).contains("blocked.example.com"))
+    }
 }

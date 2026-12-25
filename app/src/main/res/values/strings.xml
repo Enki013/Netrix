@@ -120,6 +120,14 @@
     <string name="whitelist_add">Add</string>
     <string name="whitelist_save">Save</string>
     <string name="whitelist_cancel">Cancel</string>
+    <string name="whitelist_error_empty">Enter a valid domain</string>
+    <string name="whitelist_error_too_long">Domain must be 255 bytes or fewer</string>
+    <string name="whitelist_error_too_many">Whitelist limit reached (max 4096 entries)</string>
+    <string name="whitelist_error_invalid">Domain cannot contain spaces or control characters</string>
+    <string name="whitelist_error_payload_too_large">Whitelist exceeds maximum size for Root mode</string>
+    <string name="whitelist_warning_too_many">Saved whitelist exceeds 4096 entries; remove extra entries for Root mode</string>
+    <string name="whitelist_warning_payload_too_large">Saved whitelist exceeds maximum size for Root mode; remove some entries</string>
+    <string name="whitelist_warning_invalid">Saved whitelist contains invalid or &gt;255-byte entries; edit or remove them</string>
     
     <!-- Log Screen -->
     <string name="log_title">Log Records</string>
@@ -141,6 +149,8 @@
     <string name="root_daemon_error">Daemon binary not found or failed to start</string>
     <string name="root_nfqueue_starting">Starting NFQUEUE…</string>
     <string name="root_nfqueue_failed">NFQUEUE failed to start</string>
+    <string name="root_settings_reload_failed">Settings reload rejected by daemon</string>
+    <string name="root_settings_reload_unconfirmed">Settings reload could not be confirmed</string>
     <string name="root_bypass_active">DPI bypass active - kernel mode</string>
     <string name="root_connection_lost">Connection lost</string>
     <string name="root_notification_title">Netrix (Root)</string>

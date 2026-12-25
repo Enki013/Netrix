@@ -53,6 +53,7 @@ fun SettingsScreen(
     
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     var settings by remember { mutableStateOf(DpiSettings()) }
+    val isVpnRunning by BypassVpnService.isRunning.collectAsState()
     
     LaunchedEffect(Unit) {
         SettingsRepository.settings.collect { loadedSettings ->
@@ -197,16 +198,17 @@ fun SettingsScreen(
             // === 3. DNS AND CONNECTION ===
             item {
                 SettingsSection(title = stringResource(R.string.settings_dns_connection)) {
+                    val dohDisabled = settings.useRootMode && !isVpnRunning
                     SettingsSwitchRow(
                         icon = Icons.Default.Lock,
                         title = stringResource(R.string.dns_doh),
-                        subtitle = if (settings.useRootMode) {
+                        subtitle = if (dohDisabled) {
                             stringResource(R.string.dns_doh_vpn_only)
                         } else {
                             stringResource(R.string.dns_doh_desc)
                         },
-                        checked = settings.useDoh && !settings.useRootMode,
-                        enabled = !settings.useRootMode
+                        checked = if (dohDisabled) false else settings.useDoh,
+                        enabled = !dohDisabled
                     ) { updateSettings(settings.copy(useDoh = it)) }
                     SettingsSwitchRow(Icons.Default.Dns, stringResource(R.string.dns_custom), stringResource(R.string.dns_custom_desc), settings.customDnsEnabled) { updateSettings(settings.copy(customDnsEnabled = it)) }
                     if (settings.customDnsEnabled) {

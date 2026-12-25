@@ -32,6 +32,20 @@ class UdpConnection(
         private const val MAX_WAITERS_PER_DNS_KEY = 32
         private const val DNS_HEADER_SIZE = 12
         private const val QUIC_LOG_INTERVAL_MS = 3000L
+
+        internal fun effectiveResolverScope(currentSettings: DpiSettings, dstIp: InetAddress): String {
+            val fallbackDest = dstIp.hostAddress ?: ""
+            return when {
+                currentSettings.useDoh && currentSettings.customDnsEnabled ->
+                    "doh:${currentSettings.customDns.trim()}"
+                currentSettings.useDoh ->
+                    "doh:default|udp:$fallbackDest"
+                currentSettings.customDnsEnabled ->
+                    "udp:${currentSettings.customDns.trim()}"
+                else ->
+                    "udp:$fallbackDest"
+            }
+        }
     }
 
     private class InFlightDnsKey(
@@ -97,6 +111,7 @@ class UdpConnection(
                 dnsConfigGeneration++
                 dnsCache.clear()
                 inFlightDns.clear()
+                dnsExecutor.queue.clear()
             }
         }
         LogManager.i("UDP settings updated")
@@ -148,15 +163,6 @@ class UdpConnection(
             bytesOut.addAndGet(payload.size.toLong())
         } catch (e: Exception) {
             LogManager.e("UDP Error: ${e.message}")
-        }
-    }
-
-    private fun effectiveResolverScope(currentSettings: DpiSettings, dstIp: InetAddress): String {
-        return when {
-            currentSettings.useDoh && currentSettings.customDnsEnabled -> "doh:${currentSettings.customDns.trim()}"
-            currentSettings.useDoh -> "doh:default"
-            currentSettings.customDnsEnabled -> "udp:${currentSettings.customDns.trim()}"
-            else -> "udp:${dstIp.hostAddress ?: ""}"
         }
     }
 
@@ -242,6 +248,13 @@ class UdpConnection(
         dstPort: Int,
         currentSettings: DpiSettings
     ) {
+        synchronized(dnsStateLock) {
+            if (!isRunning || key.generation != dnsConfigGeneration) {
+                inFlightDns.remove(key)
+                return
+            }
+        }
+
         var responseData: ByteArray? = null
         try {
             if (currentSettings.useDoh) {
@@ -255,7 +268,10 @@ class UdpConnection(
                 }
             }
 
-            if (responseData == null && isRunning) {
+            val stillCurrent = synchronized(dnsStateLock) {
+                isRunning && key.generation == dnsConfigGeneration
+            }
+            if (responseData == null && stillCurrent) {
                 responseData = resolveViaUdpFallback(query, dstIp, dstPort, currentSettings)
             }
         } catch (e: Exception) {
