@@ -54,6 +54,9 @@ class NfqueueService : Service() {
 
         private val _stats = MutableStateFlow(RootStats())
         val stats: StateFlow<RootStats> = _stats.asStateFlow()
+
+        private val _lastError = MutableStateFlow<String?>(null)
+        val lastError: StateFlow<String?> = _lastError.asStateFlow()
         
         private var _settings: DpiSettings = DpiSettings()
         val settings: DpiSettings get() = _settings
@@ -241,7 +244,10 @@ class NfqueueService : Service() {
         
         if (!startResult) {
             Log.e(TAG, "[DEBUG] FAILED: NFQUEUE start failed!")
-            updateNotification(getString(R.string.root_nfqueue_failed))
+            LogManager.e("NFQUEUE start failed")
+            val errMsg = getString(R.string.root_nfqueue_failed)
+            _lastError.value = errMsg
+            updateNotification(errMsg)
             delay(2000)
             DaemonController.stopDaemon()
             _isRunning.value = false
@@ -249,6 +255,7 @@ class NfqueueService : Service() {
             return
         }
         
+        _lastError.value = null
         _isRunning.value = true
         _stats.value = RootStats(running = true)
         Log.i(TAG, "[DEBUG] Step 7: SUCCESS! NFQUEUE is now running")
@@ -274,6 +281,7 @@ class NfqueueService : Service() {
         // Stop daemon
         DaemonController.stopDaemon()
         
+        _lastError.value = null
         _isRunning.value = false
         _stats.value = RootStats()
         LogManager.i("NFQUEUE stopped")
@@ -303,8 +311,19 @@ class NfqueueService : Service() {
             whitelist = _settings.whitelist
         )
         
-        DaemonController.updateSettings(daemonSettings)
-        Log.i(TAG, "Settings reloaded")
+        val updated = DaemonController.updateSettings(daemonSettings)
+        if (updated) {
+            _lastError.value = null
+            Log.i(TAG, "Settings reloaded")
+            LogManager.i("Root settings reloaded")
+            updateNotification(getString(R.string.root_bypass_active))
+        } else {
+            val errMsg = getString(R.string.root_settings_reload_failed)
+            _lastError.value = errMsg
+            Log.e(TAG, "Failed to reload settings on daemon; previous daemon settings remain active")
+            LogManager.e("Root settings reload rejected by daemon")
+            updateNotification(errMsg)
+        }
     }
     
     private fun startStatusMonitoring() {

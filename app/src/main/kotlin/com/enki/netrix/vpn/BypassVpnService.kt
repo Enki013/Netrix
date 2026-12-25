@@ -79,6 +79,10 @@ class BypassVpnService : VpnService() {
         val bytesOut: Long = 0
     )
     
+    private val lifecycleLock = Any()
+    @Volatile private var sessionGeneration = 0L
+    private var lastStartId = -1
+
     private var vpnInterface: ParcelFileDescriptor? = null
     private var vpnInput: FileInputStream? = null
     private var vpnOutput: FileOutputStream? = null
@@ -124,8 +128,10 @@ class BypassVpnService : VpnService() {
                 customDns2 = prefs.getString("dns2", "94.140.15.15") ?: "94.140.15.15",
                 blockQuic = prefs.getBoolean("block_quic", true),
                 enableLogs = prefs.getBoolean("logs", true),
-                whitelist = prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
-                    ?: DpiSettings.DEFAULT_WHITELIST
+                whitelist = DomainMatcher.sanitizeWhitelistSet(
+                    prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
+                        ?: DpiSettings.DEFAULT_WHITELIST
+                )
             )
             Log.i(TAG, "Settings loaded manually")
         } catch (e: Exception) {
@@ -134,6 +140,9 @@ class BypassVpnService : VpnService() {
     }
     
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        synchronized(lifecycleLock) {
+            lastStartId = startId
+        }
         return when (intent?.action) {
             ACTION_STOP -> {
                 stopVpn()
@@ -156,124 +165,139 @@ class BypassVpnService : VpnService() {
      * This updates settings without restarting the VPN when settings change.
      */
     private fun reloadSettingsInternal() {
-        if (!running) return
-        
-        Log.i(TAG, "Reloading settings while VPN is running...")
-        loadSettingsDirectly()
-        
-        // Pass new settings to TCP and UDP handlers
-        tcpHandler?.updateSettings(_settings)
-        udpHandler?.updateSettings(_settings)
-        
-        LogManager.enabled = _settings.enableLogs
-        Log.i(TAG, "Settings reloaded successfully")
-    }
-    
-    private fun startVpn() {
-        if (running) return
-        
-        Log.i(TAG, "Starting Netrix...")
-        // Root NFQUEUE mode and the normal VpnService tunnel must never run
-        // together: otherwise traffic can be TCP-proxied through tun0 and then
-        // intercepted/injected again by the root daemon, corrupting TLS streams.
-        NfqueueService.stop(this)
-        createNotificationChannel()
-        startForeground(NOTIFICATION_ID, createNotification())
-        
-        try {
-            val builder = Builder()
-                .setSession("Netrix")
-                .setMtu(MTU)
-                .addAddress("10.8.0.2", 32)
-                .addRoute("0.0.0.0", 0)
-                .setBlocking(true)
+        synchronized(lifecycleLock) {
+            if (!running) return
 
-            // Route IPv6 into the tunnel as well so dual-stack traffic cannot bypass
-            // Netrix; IPv6 packets receive ICMPv6 Unreachable replies for fast IPv4 fallback.
-            runCatching {
-                builder.addAddress("fd00:10:8::2", 128)
-                builder.addRoute("::", 0)
-            }.onFailure {
-                Log.w(TAG, "IPv6 tunnel capture unavailable: ${it.message}")
-            }
-            
-            builder.setConfigureIntent(
-                PendingIntent.getActivity(
-                    this,
-                    0,
-                    Intent(this, MainActivity::class.java),
-                    PendingIntent.FLAG_IMMUTABLE
-                )
-            )
-            
-            // DNS Settings
-            if (settings.customDnsEnabled) {
-                builder.addDnsServer(settings.customDns)
-                if (settings.customDns2.isNotEmpty()) {
-                    builder.addDnsServer(settings.customDns2)
-                }
-            } else {
-                builder.addDnsServer("1.1.1.1")
-            }
-            
-            // Mark as non-metered connection (Android Q+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                builder.setMetered(false)
-            }
-            
-            // Exclude our own app and core system/store packages from the tunnel.
-            (DpiSettings.DEFAULT_DISALLOWED_VPN_PACKAGES + packageName).forEach { packageToExclude ->
-                try {
-                    builder.addDisallowedApplication(packageToExclude)
-                } catch (_: Exception) {
-                    Log.w(TAG, "Could not exclude $packageToExclude from VPN")
-                }
-            }
-            
-            vpnInterface = builder.establish()
-            
-            if (vpnInterface == null) {
-                Log.e(TAG, "Failed to establish VPN")
-                stopSelf()
-                return
-            }
-            
-            vpnInput = FileInputStream(vpnInterface!!.fileDescriptor)
-            vpnOutput = FileOutputStream(vpnInterface!!.fileDescriptor)
-            tunWriter = TunWriter(vpnOutput!!) { err ->
-                Log.e(TAG, "TUN writer failed, stopping VPN: ${err.message}")
-                Thread({ stopVpn() }, "Netrix-TunFailureStop").apply {
-                    isDaemon = true
-                    start()
-                }
-            }
-            
-            tcpHandler = TcpConnection(this, tunWriter!!, settings)
-            udpHandler = UdpConnection(this, tunWriter!!, settings)
-            
-            running = true
-            _isRunning.value = true
-            
-            Thread({ runVpnLoop() }, "Netrix-Loop").start()
-            Log.i(TAG, "Netrix started successfully")
-            
-        } catch (e: Exception) {
-            Log.e(TAG, "Error starting VPN: ${e.message}")
-            stopVpn()
+            Log.i(TAG, "Reloading settings while VPN is running...")
+            loadSettingsDirectly()
+
+            // Pass new settings to TCP and UDP handlers
+            tcpHandler?.updateSettings(_settings)
+            udpHandler?.updateSettings(_settings)
+
+            LogManager.enabled = _settings.enableLogs
+            Log.i(TAG, "Settings reloaded successfully")
         }
     }
     
-    private fun runVpnLoop() {
+    private fun startVpn() {
+        synchronized(lifecycleLock) {
+            if (running) return
+
+            val myGeneration = ++sessionGeneration
+            Log.i(TAG, "Starting Netrix...")
+            // Root NFQUEUE mode and the normal VpnService tunnel must never run
+            // together: otherwise traffic can be TCP-proxied through tun0 and then
+            // intercepted/injected again by the root daemon, corrupting TLS streams.
+            NfqueueService.stop(this)
+            createNotificationChannel()
+            startForeground(NOTIFICATION_ID, createNotification())
+
+            try {
+                val builder = Builder()
+                    .setSession("Netrix")
+                    .setMtu(MTU)
+                    .addAddress("10.8.0.2", 32)
+                    .addRoute("0.0.0.0", 0)
+                    .setBlocking(true)
+
+                // Route IPv6 into the tunnel as well so dual-stack traffic cannot bypass
+                // Netrix; IPv6 packets receive ICMPv6 Unreachable replies for fast IPv4 fallback.
+                runCatching {
+                    builder.addAddress("fd00:10:8::2", 128)
+                    builder.addRoute("::", 0)
+                }.onFailure {
+                    Log.w(TAG, "IPv6 tunnel capture unavailable: ${it.message}")
+                }
+
+                builder.setConfigureIntent(
+                    PendingIntent.getActivity(
+                        this,
+                        0,
+                        Intent(this, MainActivity::class.java),
+                        PendingIntent.FLAG_IMMUTABLE
+                    )
+                )
+
+                // DNS Settings
+                if (settings.customDnsEnabled) {
+                    builder.addDnsServer(settings.customDns)
+                    if (settings.customDns2.isNotEmpty()) {
+                        builder.addDnsServer(settings.customDns2)
+                    }
+                } else {
+                    builder.addDnsServer("1.1.1.1")
+                }
+
+                // Mark as non-metered connection (Android Q+)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    builder.setMetered(false)
+                }
+
+                // Exclude our own app and core system/store packages from the tunnel.
+                (DpiSettings.DEFAULT_DISALLOWED_VPN_PACKAGES + packageName).forEach { packageToExclude ->
+                    try {
+                        builder.addDisallowedApplication(packageToExclude)
+                    } catch (_: Exception) {
+                        Log.w(TAG, "Could not exclude $packageToExclude from VPN")
+                    }
+                }
+
+                vpnInterface = builder.establish()
+
+                if (vpnInterface == null) {
+                    Log.e(TAG, "Failed to establish VPN")
+                    stopSelf()
+                    return
+                }
+
+                val loopInput = FileInputStream(vpnInterface!!.fileDescriptor)
+                val loopOutput = FileOutputStream(vpnInterface!!.fileDescriptor)
+                val loopWriter = TunWriter(loopOutput) { err ->
+                    Log.e(TAG, "TUN writer failed (gen=$myGeneration), stopping VPN: ${err.message}")
+                    Thread({ stopVpn(expectedGeneration = myGeneration) }, "Netrix-TunFailureStop-$myGeneration").apply {
+                        isDaemon = true
+                        start()
+                    }
+                }
+                val loopTcp = TcpConnection(this, loopWriter, settings)
+                val loopUdp = UdpConnection(this, loopWriter, settings)
+
+                vpnInput = loopInput
+                vpnOutput = loopOutput
+                tunWriter = loopWriter
+                tcpHandler = loopTcp
+                udpHandler = loopUdp
+
+                running = true
+                _isRunning.value = true
+
+                Thread({ runVpnLoop(myGeneration, loopInput, loopTcp, loopUdp, loopWriter) }, "Netrix-Loop-$myGeneration").start()
+                Log.i(TAG, "Netrix started successfully")
+
+            } catch (e: Exception) {
+                Log.e(TAG, "Error starting VPN: ${e.message}")
+                stopVpn(expectedGeneration = myGeneration)
+            }
+        }
+    }
+    
+    private fun runVpnLoop(
+        myGeneration: Long,
+        input: FileInputStream,
+        tcp: TcpConnection,
+        udp: UdpConnection,
+        writer: TunWriter
+    ) {
         val buffer = ByteBuffer.allocate(32768)
-        val input = vpnInput ?: return
-        
-        while (running) {
+
+        while (running && sessionGeneration == myGeneration) {
             try {
                 buffer.clear()
                 val length = input.read(buffer.array())
                 if (length > 0) {
                     buffer.limit(length)
-                    processPacket(buffer, length)
+                    processPacket(buffer, length, tcp, udp, writer)
                     packetsIn++
                     updateStatsThrottled()
                 } else if (length == 0) {
@@ -282,13 +306,19 @@ class BypassVpnService : VpnService() {
                     break
                 }
             } catch (e: Exception) {
-                if (running) Log.e(TAG, "Loop error: ${e.message}")
+                if (running && sessionGeneration == myGeneration) Log.e(TAG, "Loop error: ${e.message}")
                 break
             }
         }
     }
     
-    private fun processPacket(buffer: ByteBuffer, length: Int) {
+    private fun processPacket(
+        buffer: ByteBuffer,
+        length: Int,
+        tcp: TcpConnection,
+        udp: UdpConnection,
+        writer: TunWriter
+    ) {
         try {
             val raw = buffer.array()
             val version = (raw[0].toInt() ushr 4) and 0x0F
@@ -297,18 +327,18 @@ class BypassVpnService : VpnService() {
                     val packet = Packet(buffer)
                     when (packet.protocol) {
                         Packet.PROTOCOL_TCP -> {
-                            tcpHandler?.processPacket(packet)
+                            tcp.processPacket(packet)
                             packetsOut++
                         }
                         Packet.PROTOCOL_UDP -> {
-                            udpHandler?.processPacket(packet)
+                            udp.processPacket(packet)
                             packetsOut++
                         }
                     }
                 }
                 6 -> {
                     PacketBuilder.buildIpv6Unreachable(raw, length)?.let { icmpv6 ->
-                        tunWriter?.write(icmpv6)
+                        writer.write(icmpv6)
                     }
                 }
             }
@@ -339,36 +369,47 @@ class BypassVpnService : VpnService() {
         )
     }
     
-    private fun stopVpn() {
-        // Don't run again if already stopped (prevent duplicate logs)
-        if (!running && vpnInterface == null) {
+    private fun stopVpn(expectedGeneration: Long? = null) {
+        synchronized(lifecycleLock) {
+            if (expectedGeneration != null && sessionGeneration != expectedGeneration) {
+                Log.i(TAG, "Ignoring stale TUN failure stop for generation $expectedGeneration (current=$sessionGeneration)")
+                return
+            }
+
+            // Don't run again if already stopped (prevent duplicate logs)
+            if (!running && vpnInterface == null && tunWriter == null) {
+                if (expectedGeneration == null) {
+                    _isRunning.value = false
+                    if (lastStartId > 0) stopSelf(lastStartId) else stopSelf()
+                }
+                return
+            }
+
+            Log.i(TAG, "Stopping Netrix...")
+            sessionGeneration++
+            running = false
+            updateStats()
+            tcpHandler?.stop()
+            udpHandler?.stop()
+            tunWriter?.stop()
+            // Close resources - nothing to do if error occurs
+            runCatching {
+                vpnInput?.close()
+                vpnOutput?.close()
+                vpnInterface?.close()
+            }
+            vpnInput = null
+            vpnOutput = null
+            tunWriter = null
+            vpnInterface = null
+            tcpHandler = null
+            udpHandler = null
+            // Publish disconnected state only after shared fields are closed and cleared.
             _isRunning.value = false
-            stopSelf()
-            return
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            if (lastStartId > 0) stopSelf(lastStartId) else stopSelf()
+            Log.i(TAG, "Netrix stopped")
         }
-        
-        Log.i(TAG, "Stopping Netrix...")
-        running = false
-        updateStats()
-        _isRunning.value = false
-        tcpHandler?.stop()
-        udpHandler?.stop()
-        tunWriter?.stop()
-        // Close resources - nothing to do if error occurs
-        runCatching {
-            vpnInput?.close()
-            vpnOutput?.close()
-            vpnInterface?.close()
-        }
-        vpnInput = null
-        vpnOutput = null
-        tunWriter = null
-        vpnInterface = null
-        tcpHandler = null
-        udpHandler = null
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
-        Log.i(TAG, "Netrix stopped")
     }
     
     private fun createNotificationChannel() {

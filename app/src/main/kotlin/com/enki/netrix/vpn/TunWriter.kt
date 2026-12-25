@@ -106,6 +106,8 @@ class TunWriter(
         }
     }
 
+    fun isRunning(): Boolean = running.get()
+
     fun stop() {
         if (!running.compareAndSet(true, false)) return
         queue.clear()

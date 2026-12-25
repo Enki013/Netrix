@@ -41,6 +41,7 @@ static FILE* log_file = NULL;
 
 static volatile int running = 1;
 static volatile int nfqueue_active = 0;
+static bool g_iptables_incomplete = false;
 static int server_socket = -1;
 static pthread_t nfqueue_thread;
 static pthread_mutex_t state_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -632,8 +633,9 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
             new_settings.desync_https != prev_settings.desync_https ||
             new_settings.desync_http != prev_settings.desync_http ||
             new_settings.block_quic != prev_settings.block_quic;
+        bool need_fw_rebuild = fw_changed || g_iptables_incomplete;
 
-        if (nfqueue_active && fw_changed) {
+        if (nfqueue_active && need_fw_rebuild) {
             if (setup_iptables(&new_settings) < 0) {
                 LOG("ERROR: iptables rebuild failed; restoring previous rules");
                 (void)setup_iptables(&prev_settings);
@@ -646,7 +648,7 @@ static int parse_and_execute_command(const char* cmd, char* response, size_t res
 
         if (has_wl) {
             if (dpi_whitelist_replace((const char* const*)wl_entries, wl_count) < 0) {
-                if (nfqueue_active && fw_changed) {
+                if (nfqueue_active && need_fw_rebuild) {
                     (void)setup_iptables(&prev_settings);
                 }
                 free_whitelist_entries(wl_entries, wl_count);
@@ -838,11 +840,14 @@ static int setup_family_iptables(const char* ipt, bool is_ipv6, const DpiBypassS
 static int setup_iptables(const DpiBypassSettings* cfg) {
     LOG("=== SETTING UP IPTABLES/IP6TABLES (mangle/connbytes + QUIC) ===");
     clear_iptables();
+    g_iptables_incomplete = false;
 
     if (setup_family_iptables("iptables", false, cfg) < 0) {
+        g_iptables_incomplete = true;
         return -1;
     }
     if (setup_family_iptables("ip6tables", true, cfg) < 0) {
+        g_iptables_incomplete = true;
         LOG("Warning: ip6tables setup skipped/incomplete; IPv4 rules remain active");
     }
 
@@ -852,6 +857,7 @@ static int setup_iptables(const DpiBypassSettings* cfg) {
 
 static int clear_iptables(void) {
     LOG("Clearing iptables/ip6tables...");
+    g_iptables_incomplete = false;
     clear_family_chains("iptables");
     clear_family_chains("ip6tables");
 

@@ -2,6 +2,7 @@ package com.enki.netrix.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.enki.netrix.vpn.DomainMatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,8 +45,10 @@ object SettingsRepository {
                 AppTheme.valueOf(prefs.getString("app_theme", "SYSTEM") ?: "SYSTEM")
             } catch (e: Exception) { AppTheme.SYSTEM },
 
-            whitelist = prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST) 
-                ?: DpiSettings.DEFAULT_WHITELIST,
+            whitelist = DomainMatcher.sanitizeWhitelistSet(
+                prefs.getStringSet("whitelist", DpiSettings.DEFAULT_WHITELIST)
+                    ?: DpiSettings.DEFAULT_WHITELIST
+            ),
 
             bufferSize = prefs.getInt("buffer_size", 32768),
             tcpFastOpen = prefs.getBoolean("tcp_fast_open", false),

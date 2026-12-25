@@ -66,6 +66,7 @@ class TcpConnection(
         val dstPort: Int
     ) {
         val lock = ReentrantLock()
+        val outboundLock = ReentrantLock()
         val seqTracker = TcpSequenceTracker()
         val writeQueue = LinkedBlockingQueue<ByteArray>()
 
@@ -77,6 +78,7 @@ class TcpConnection(
 
         @Volatile var clientFinReceived: Boolean = false
         var serverFinSent: Boolean = false
+        var serverRstSent: Boolean = false
         var firstDataSent: Boolean = false
         val isHttps: Boolean = dstPort == 443
 
@@ -233,6 +235,34 @@ class TcpConnection(
                             }
                             payloadToSend = baos.toByteArray()
                         }
+                    } else if (settings.desyncHttp && DpiBypass.isIncompleteHttpRequestPrefix(chunk)) {
+                        val baos = ByteArrayOutputStream(minOf(DpiBypass.MAX_HTTP_HEADER_REASSEMBLY_BYTES, 1024))
+                        baos.write(chunk)
+                        val deadlineNs = System.nanoTime() + CLIENT_HELLO_REASSEMBLY_TIMEOUT_MS * 1_000_000L
+
+                        while (baos.size() < DpiBypass.MAX_HTTP_HEADER_REASSEMBLY_BYTES &&
+                            isRunning &&
+                            session.state != SessionState.CLOSED
+                        ) {
+                            val remainingMs = (deadlineNs - System.nanoTime()) / 1_000_000L
+                            if (remainingMs <= 0L) break
+                            val next = session.writeQueue.poll(remainingMs, TimeUnit.MILLISECONDS) ?: break
+                            if (next === CLOSE_SENTINEL) {
+                                shouldAbort = true
+                                break
+                            }
+                            if (next === FIN_SENTINEL) {
+                                sawFin = true
+                                break
+                            }
+                            baos.write(next)
+                            val current = baos.toByteArray()
+                            if (!DpiBypass.isIncompleteHttpRequestPrefix(current)) {
+                                payloadToSend = current
+                                break
+                            }
+                            payloadToSend = current
+                        }
                     }
 
                     if (shouldAbort) break
@@ -287,6 +317,9 @@ class TcpConnection(
                         bytesIn.addAndGet(bytesRead.toLong())
                         session.lastActivity = System.currentTimeMillis()
                         if (!sendToClient(session, buffer.copyOf(bytesRead))) {
+                            if (isRunning && session.state != SessionState.CLOSED && tunWriter.isRunning()) {
+                                sendRst(session, retryOnCongestion = true)
+                            }
                             break
                         }
                     }
@@ -308,7 +341,10 @@ class TcpConnection(
     }
 
     private fun handleData(packet: Packet, key: String) {
-        val session = sessions[key] ?: return
+        val session = sessions[key] ?: run {
+            sendStatelessRst(packet)
+            return
+        }
         val payload = packet.getPayload()
         if (payload.isEmpty()) return
 
@@ -363,30 +399,34 @@ class TcpConnection(
         var offset = 0
         while (offset < data.size && isRunning && session.state != SessionState.CLOSED) {
             val chunkSize = minOf(MAX_TCP_PAYLOAD, data.size - offset)
-            val bytes = session.lock.withLock {
-                if (session.state == SessionState.CLOSED) return false
-                val packet = PacketBuilder.buildTcpPacket(
-                    srcIp = session.dstIp,
-                    dstIp = session.srcIp,
-                    srcPort = session.dstPort,
-                    dstPort = session.srcPort,
-                    seqNum = session.serverSeq,
-                    ackNum = session.seqTracker.nextExpectedSeq,
-                    flags = Packet.TCP_PSH or Packet.TCP_ACK,
-                    windowSize = WINDOW_SIZE,
-                    payload = data.copyOfRange(offset, offset + chunkSize)
-                )
-                bufferToByteArray(packet)
-            }
+            val sent = session.outboundLock.withLock {
+                val bytes = session.lock.withLock {
+                    if (session.state == SessionState.CLOSED) return false
+                    val packet = PacketBuilder.buildTcpPacket(
+                        srcIp = session.dstIp,
+                        dstIp = session.srcIp,
+                        srcPort = session.dstPort,
+                        dstPort = session.srcPort,
+                        seqNum = session.serverSeq,
+                        ackNum = session.seqTracker.nextExpectedSeq,
+                        flags = Packet.TCP_PSH or Packet.TCP_ACK,
+                        windowSize = WINDOW_SIZE,
+                        payload = data.copyOfRange(offset, offset + chunkSize)
+                    )
+                    bufferToByteArray(packet)
+                }
 
-            if (!tunWriter.writeBlocking(bytes)) {
-                LogManager.w("TCP segment rejected by TunWriter; closing ${session.dstIp.hostAddress}")
-                return false
+                if (!tunWriter.writeBlocking(bytes)) {
+                    LogManager.w("TCP segment rejected by TunWriter; closing ${session.dstIp.hostAddress}")
+                    false
+                } else {
+                    session.lock.withLock {
+                        session.serverSeq = (session.serverSeq + chunkSize) and SEQ_MASK
+                    }
+                    true
+                }
             }
-
-            session.lock.withLock {
-                session.serverSeq = (session.serverSeq + chunkSize) and SEQ_MASK
-            }
+            if (!sent) return false
             offset += chunkSize
         }
         return true
@@ -409,40 +449,91 @@ class TcpConnection(
     }
 
     private fun sendFin(session: TcpSession) {
-        val finBytes = session.lock.withLock {
-            if (session.state == SessionState.CLOSED || session.serverFinSent) return
-            val packet = PacketBuilder.buildTcpPacket(
-                srcIp = session.dstIp,
-                dstIp = session.srcIp,
-                srcPort = session.dstPort,
-                dstPort = session.srcPort,
-                seqNum = session.serverSeq,
-                ackNum = session.seqTracker.nextExpectedSeq,
-                flags = Packet.TCP_FIN or Packet.TCP_ACK,
-                windowSize = WINDOW_SIZE,
-                payload = ByteArray(0)
-            )
-            bufferToByteArray(packet)
-        }
+        session.outboundLock.withLock {
+            val finBytes = session.lock.withLock {
+                if (session.state == SessionState.CLOSED || session.serverFinSent || session.serverRstSent) return
+                val packet = PacketBuilder.buildTcpPacket(
+                    srcIp = session.dstIp,
+                    dstIp = session.srcIp,
+                    srcPort = session.dstPort,
+                    dstPort = session.srcPort,
+                    seqNum = session.serverSeq,
+                    ackNum = session.seqTracker.nextExpectedSeq,
+                    flags = Packet.TCP_FIN or Packet.TCP_ACK,
+                    windowSize = WINDOW_SIZE,
+                    payload = ByteArray(0)
+                )
+                bufferToByteArray(packet)
+            }
 
-        if (!tunWriter.writeBlocking(finBytes, 1000L)) {
-            LogManager.w("FIN-ACK rejected by TunWriter for ${session.dstIp.hostAddress}")
-            return
-        }
+            if (!tunWriter.writeBlocking(finBytes, 1000L)) {
+                LogManager.w("FIN-ACK rejected by TunWriter for ${session.dstIp.hostAddress}")
+                return
+            }
 
-        session.lock.withLock {
-            if (session.state == SessionState.CLOSED || session.serverFinSent) return
-            session.serverFinSent = true
-            session.state = SessionState.FIN_WAIT
-            session.serverSeq = (session.serverSeq + 1L) and SEQ_MASK
+            session.lock.withLock {
+                if (session.state == SessionState.CLOSED || session.serverFinSent || session.serverRstSent) return
+                session.serverFinSent = true
+                session.state = SessionState.FIN_WAIT
+                session.serverSeq = (session.serverSeq + 1L) and SEQ_MASK
+            }
         }
     }
 
-    private fun sendRst(session: TcpSession) {
-        session.lock.withLock {
-            if (session.state == SessionState.CLOSED) return
-            sendTcpPacketLocked(session, Packet.TCP_RST or Packet.TCP_ACK)
+    private fun sendRst(session: TcpSession, retryOnCongestion: Boolean = false) {
+        session.outboundLock.withLock {
+            val rstBytes = session.lock.withLock {
+                if (session.state == SessionState.CLOSED || session.serverRstSent) return
+                val packet = PacketBuilder.buildTcpPacket(
+                    srcIp = session.dstIp,
+                    dstIp = session.srcIp,
+                    srcPort = session.dstPort,
+                    dstPort = session.srcPort,
+                    seqNum = session.serverSeq,
+                    ackNum = session.seqTracker.nextExpectedSeq,
+                    flags = Packet.TCP_RST or Packet.TCP_ACK,
+                    windowSize = WINDOW_SIZE,
+                    payload = ByteArray(0)
+                )
+                bufferToByteArray(packet)
+            }
+
+            val maxAttempts = if (retryOnCongestion) 3 else 1
+            val timeoutMs = if (retryOnCongestion) 1000L else 500L
+            var sent = false
+            var attempt = 0
+            while (attempt < maxAttempts && isRunning && tunWriter.isRunning()) {
+                if (tunWriter.writeBlocking(rstBytes, timeoutMs)) {
+                    sent = true
+                    break
+                }
+                attempt++
+            }
+
+            if (sent) {
+                session.lock.withLock {
+                    session.serverRstSent = true
+                }
+            } else {
+                LogManager.w("RST-ACK rejected by TunWriter for ${session.dstIp.hostAddress}")
+            }
         }
+    }
+
+    private fun sendStatelessRst(packet: Packet) {
+        if (!packet.isAck || packet.isRst) return
+        val rstPacket = PacketBuilder.buildTcpPacket(
+            srcIp = packet.destinationAddress,
+            dstIp = packet.sourceAddress,
+            srcPort = packet.destinationPort,
+            dstPort = packet.sourcePort,
+            seqNum = packet.acknowledgmentNumber,
+            ackNum = 0L,
+            flags = Packet.TCP_RST,
+            windowSize = 0,
+            payload = ByteArray(0)
+        )
+        tunWriter.write(bufferToByteArray(rstPacket))
     }
 
     private fun bufferToByteArray(buffer: ByteBuffer): ByteArray {
