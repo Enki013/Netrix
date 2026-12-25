@@ -524,7 +524,7 @@ data class NfqueueSettings(
     val desyncHttp: Boolean = true,
     val mixHostCase: Boolean = true,
     val blockQuic: Boolean = true,
-    val fakeTtl: Int = 4,
+    val fakeTtl: Int = 1,
     val whitelist: Set<String> = emptySet()
 ) {
     fun toJson(): String {

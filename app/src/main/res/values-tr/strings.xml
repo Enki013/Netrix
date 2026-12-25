@@ -52,8 +52,14 @@
     <string name="bypass_split">Split</string>
     <string name="bypass_split_reverse">Ters Split</string>
     <string name="bypass_disorder">Disorder</string>
+    <string name="bypass_multi_split">Çoklu Split</string>
     <string name="bypass_fake">Fake</string>
-    <string name="bypass_gecit_fake">Gecit Fake</string>
+    <string name="bypass_desc_tls_record">TLS ClientHello\'yu 2 geçerli TLS kaydına böler (VPN için en güvenli)</string>
+    <string name="bypass_desc_split">SNI/Host\'u 2 sıralı TCP parçasına böler (en stabil)</string>
+    <string name="bypass_desc_split_reverse">2. TCP parçasını 1.\'den önce gönderir (TTL ayarı gerektirmeden güçlü bypass)</string>
+    <string name="bypass_desc_multi_split">SNI/Host\'u sıralı birden fazla TCP parçasına böler</string>
+    <string name="bypass_desc_disorder">SNI/Host\'u çoklu parçalara bölüp ters sırada gönderir</string>
+    <string name="bypass_desc_fake">Gerçek paketten önce düşük TTL sahte ClientHello gönderir (en güçlü)</string>
     
     <string name="bypass_https_desync">HTTPS Desync</string>
     <string name="bypass_https_desync_desc">Güvenli HTTPS (TLS) bağlantılarını işle</string>

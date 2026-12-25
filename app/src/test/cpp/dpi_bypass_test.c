@@ -287,7 +287,7 @@ static void test_split_and_disorder_ipv4_ipv6(void) {
     assert(ntohl(((struct tcphdr*)(g_captured[0].data + 20))->seq) > 10000);
     assert(ntohl(((struct tcphdr*)(g_captured[1].data + 20))->seq) == 10000);
 
-    // IPv6 DISORDER (unique seq offsets, valid TCPv6 checksums)
+    // IPv6 DISORDER (reverse-order seq offsets, valid TCPv6 checksums)
     cfg.method = BYPASS_DISORDER;
     dpi_bypass_update_settings(&cfg);
     uint8_t raw6[2500];
@@ -301,6 +301,10 @@ static void test_split_and_disorder_ipv4_ipv6(void) {
         assert(g_captured[i].mark == 0x50065 && g_captured[i].outdev == 9);
         assert(!contains_bytes(g_captured[i].data + 60, g_captured[i].len - 60, "blocked-site.example.org"));
     }
+    assert(ntohl(((struct tcphdr*)(g_captured[0].data + 40))->seq) > ntohl(((struct tcphdr*)(g_captured[1].data + 40))->seq));
+    assert(ntohl(((struct tcphdr*)(g_captured[1].data + 40))->seq) > ntohl(((struct tcphdr*)(g_captured[2].data + 40))->seq));
+    assert(ntohl(((struct tcphdr*)(g_captured[2].data + 40))->seq) > ntohl(((struct tcphdr*)(g_captured[3].data + 40))->seq));
+    assert(ntohl(((struct tcphdr*)(g_captured[3].data + 40))->seq) == 20000U);
 
     // IPv4 DISORDER_REVERSE unique IP IDs
     cfg.method = BYPASS_DISORDER_REVERSE;
@@ -334,7 +338,7 @@ static void test_fake_methods_and_http_safe_parse(void) {
     };
     dpi_bypass_init(&cfg);
 
-    // BYPASS_FAKE (BadSeq + SNI split)
+    // BYPASS_FAKE on IPv4 (low TTL + SNI split)
     uint8_t raw4[2500];
     uint32_t raw4_len = build_ipv4_tcp(raw4, 51000, 443, 100000, 10, 0x18, hello, hello_len);
     NfqueuePacket pkt4 = { .packet_id = 10, .payload = raw4, .payload_len = raw4_len };
@@ -344,8 +348,8 @@ static void test_fake_methods_and_http_safe_parse(void) {
     assert_valid_v4_packet(&g_captured[0]);
     assert_valid_v4_packet(&g_captured[1]);
     assert_valid_v4_packet(&g_captured[2]);
-    assert(ntohl(((struct tcphdr*)(g_captured[0].data + 20))->seq) == (uint32_t)(100000U - 65536U));
-    assert(((struct iphdr*)g_captured[0].data)->ttl == 64);
+    assert(ntohl(((struct tcphdr*)(g_captured[0].data + 20))->seq) == 100000U);
+    assert(((struct iphdr*)g_captured[0].data)->ttl == 5);
     // Ensure TLS ClientHello Random is non-zero
     bool any_nonzero = false;
     for (int i = 11; i < 43; i++) {
@@ -353,9 +357,7 @@ static void test_fake_methods_and_http_safe_parse(void) {
     }
     assert(any_nonzero);
 
-    // BYPASS_GECIT_FAKE on IPv6 (low HopLimit + SNI split)
-    cfg.method = BYPASS_GECIT_FAKE;
-    dpi_bypass_update_settings(&cfg);
+    // BYPASS_FAKE on IPv6 (low HopLimit + SNI split)
     uint8_t raw6[2500];
     uint32_t raw6_len = build_ipv6_tcp(raw6, 52000, 443, 50000, 0x18, hello, hello_len);
     NfqueuePacket pkt6 = { .packet_id = 11, .payload = raw6, .payload_len = raw6_len };

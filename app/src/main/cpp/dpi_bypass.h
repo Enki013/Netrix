@@ -2,7 +2,7 @@
  * dpi_bypass.h
  *
  * Native dual-stack DPI bypass implementation for kernel-level packet manipulation.
- * Supports: SPLIT, SPLIT_REVERSE, DISORDER, DISORDER_REVERSE, GECIT_FAKE (low TTL), FAKE (badseq)
+ * Supports: SPLIT, SPLIT_REVERSE, DISORDER, DISORDER_REVERSE, FAKE (low TTL)
  */
 
 #ifndef DPI_BYPASS_H
@@ -23,8 +23,7 @@ typedef enum {
     BYPASS_SPLIT_REVERSE = 2,
     BYPASS_DISORDER = 3,
     BYPASS_DISORDER_REVERSE = 4,
-    BYPASS_GECIT_FAKE = 5,
-    BYPASS_FAKE = 6
+    BYPASS_FAKE = 5
 } BypassMethod;
 
 // DPI bypass settings
@@ -37,7 +36,7 @@ typedef struct {
     bool desync_http;              // Apply to HTTP (port 80)
     bool mix_host_case;            // Mix case of HTTP Host header name (Host -> hoSt)
     bool block_quic;               // Block QUIC (UDP 443)
-    uint8_t fake_ttl;              // Low TTL/HopLimit for gecit-style fake ClientHello (default: 4)
+    uint8_t fake_ttl;              // Low TTL/HopLimit for fake ClientHello (default: 1)
 } DpiBypassSettings;
 
 // Statistics

@@ -3,8 +3,8 @@
  *
  * Native dual-stack (IPv4/IPv6) DPI bypass implementation.
  * Preserves Android netd fwmark and outgoing interface index on raw injection,
- * splits strictly inside SNI/Host, pairs fake ClientHello packets (BadSeq or
- * low TTL/HopLimit) with SNI splitting, and avoids blocking sleeps on NFQUEUE.
+ * splits strictly inside SNI/Host, pairs low-TTL/HopLimit fake ClientHello
+ * packets with SNI splitting, and avoids blocking sleeps on NFQUEUE.
  */
 
 #ifndef _GNU_SOURCE
@@ -46,9 +46,8 @@
 #define MAX_DESYNC_FLOWS 512
 #define DESYNC_FLOW_TTL_SEC 120
 #define MAX_RAW_MICRO_DELAY_US 1000
-#define BADSEQ_DELTA 65536U
 
-#define GECIT_FAKE_SNI "www.google.com"
+#define FAKE_CLIENT_HELLO_SNI "www.google.com"
 
 typedef struct {
     uint8_t ip_version;
@@ -88,7 +87,7 @@ static struct {
         .desync_http = true,
         .mix_host_case = true,
         .block_quic = true,
-        .fake_ttl = 4
+        .fake_ttl = 1
     },
     .stats = {0},
     .lock = PTHREAD_MUTEX_INITIALIZER,
@@ -109,7 +108,7 @@ static struct {
 
 static uint64_t g_pkt_id = 0;
 
-static const uint8_t GECIT_FAKE_CLIENT_HELLO[] = {
+static const uint8_t FAKE_CLIENT_HELLO[] = {
     0x16, 0x03, 0x01, 0x00, 0x46, 0x01, 0x00, 0x00, 0x42, 0x03, 0x03,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -138,8 +137,7 @@ static int apply_split_with_injection(const NfqueuePacket* pkt, bool is_tls,
 static int apply_disorder_with_injection(const NfqueuePacket* pkt, bool is_tls,
                                          const DpiBypassSettings* cfg, bool reverse);
 static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_tls,
-                                             const DpiBypassSettings* cfg, bool use_bad_seq,
-                                             uint64_t pkt_id);
+                                             const DpiBypassSettings* cfg, uint64_t pkt_id);
 static void micro_delay_for_raw(uint32_t configured_ms);
 static uint16_t calculate_ip_checksum(const struct iphdr* ip);
 static uint16_t calculate_tcp_checksum_v4(const struct iphdr* ip, const struct tcphdr* tcp,
@@ -414,12 +412,8 @@ NfqueueVerdict dpi_bypass_process_packet(NfqueuePacket* packet, void* user_data)
 
     int result = -1;
     switch (cfg.method) {
-        case BYPASS_GECIT_FAKE:
-            result = apply_fake_client_hello_and_split(&meta, is_tls, &cfg, false, pkt_id);
-            break;
-
         case BYPASS_FAKE:
-            result = apply_fake_client_hello_and_split(&meta, is_tls, &cfg, true, pkt_id);
+            result = apply_fake_client_hello_and_split(&meta, is_tls, &cfg, pkt_id);
             break;
 
         case BYPASS_SPLIT:
@@ -431,7 +425,7 @@ NfqueueVerdict dpi_bypass_process_packet(NfqueuePacket* packet, void* user_data)
             break;
 
         case BYPASS_DISORDER:
-            result = apply_disorder_with_injection(&meta, is_tls, &cfg, false);
+            result = apply_disorder_with_injection(&meta, is_tls, &cfg, true);
             break;
 
         case BYPASS_DISORDER_REVERSE:
@@ -850,12 +844,11 @@ static void fill_fake_random(uint8_t out[32], uint32_t seed) {
 }
 
 /**
- * Injects a fake TLS ClientHello (either BADSEQ out-of-window or low TTL/HopLimit)
- * with randomized TLS Random, then immediately splits the real ClientHello inside SNI.
+ * Injects a low-TTL/HopLimit fake TLS ClientHello with randomized TLS Random,
+ * then immediately splits the real ClientHello inside SNI.
  */
 static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_tls,
-                                             const DpiBypassSettings* cfg, bool use_bad_seq,
-                                             uint64_t pkt_id) {
+                                             const DpiBypassSettings* cfg, uint64_t pkt_id) {
     if (!is_tls) {
         return apply_split_with_injection(pkt, false, cfg, false);
     }
@@ -863,16 +856,15 @@ static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_t
     const struct tcphdr* orig_tcp = (const struct tcphdr*)(pkt->payload + pkt->l4_offset);
     uint32_t orig_seq = ntohl(orig_tcp->seq);
 
-    uint8_t fake_hello[sizeof(GECIT_FAKE_CLIENT_HELLO)];
-    memcpy(fake_hello, GECIT_FAKE_CLIENT_HELLO, sizeof(fake_hello));
+    uint8_t fake_hello[sizeof(FAKE_CLIENT_HELLO)];
+    memcpy(fake_hello, FAKE_CLIENT_HELLO, sizeof(fake_hello));
     uint32_t seed = orig_seq ^ ((uint32_t)pkt->src_port << 16) ^ (uint32_t)pkt->dst_port ^
                     (uint32_t)time(NULL) ^ (uint32_t)pkt_id;
     fill_fake_random(fake_hello + 11, seed);
 
-    uint32_t seq_offset = use_bad_seq ? (uint32_t)(0U - BADSEQ_DELTA) : 0U;
     uint32_t fake_len = 0;
     uint8_t* fake_pkt = create_tcp_fragment(
-        pkt, fake_hello, sizeof(fake_hello), seq_offset, 0, true, &fake_len
+        pkt, fake_hello, sizeof(fake_hello), 0U, 0, true, &fake_len
     );
     if (fake_pkt == NULL) {
         return -1;
@@ -886,13 +878,11 @@ static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_t
     fake_tcp->psh = 1;
 
     uint8_t ttl = cfg->fake_ttl;
-    if (ttl < 1 || ttl > 32) ttl = 4;
+    if (ttl < 1 || ttl > 32) ttl = 1;
 
     if (pkt->ip_version == 4) {
         struct iphdr* fake_ip = (struct iphdr*)fake_pkt;
-        if (!use_bad_seq) {
-            fake_ip->ttl = ttl;
-        }
+        fake_ip->ttl = ttl;
         fake_ip->check = 0;
         fake_ip->check = calculate_ip_checksum(fake_ip);
         fake_tcp->check = 0;
@@ -900,9 +890,7 @@ static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_t
             fake_ip, fake_tcp, fake_pkt + pkt->l4_offset + fake_tcp_hdr_len, sizeof(fake_hello)
         );
     } else {
-        if (!use_bad_seq) {
-            fake_pkt[7] = ttl; // IPv6 Hop Limit
-        }
+        fake_pkt[7] = ttl; // IPv6 Hop Limit
         fake_tcp->check = 0;
         fake_tcp->check = calculate_tcp_checksum_v6(
             pkt->src_ip6, pkt->dst_ip6, fake_tcp,
@@ -910,9 +898,8 @@ static int apply_fake_client_hello_and_split(const NfqueuePacket* pkt, bool is_t
         );
     }
 
-    LOGI("[%s] Sending fake ClientHello v%u: sni=%s ttl=%u seq=%u len=%u",
-         use_bad_seq ? "FAKE-BADSEQ" : "GECIT-FAKE",
-         pkt->ip_version, GECIT_FAKE_SNI, use_bad_seq ? 64 : ttl,
+    LOGI("[FAKE] Sending fake ClientHello v%u: sni=%s ttl=%u seq=%u len=%u",
+         pkt->ip_version, FAKE_CLIENT_HELLO_SNI, ttl,
          ntohl(fake_tcp->seq), fake_len);
 
     int fake_res = send_packet_for_meta(pkt, fake_pkt, fake_len);

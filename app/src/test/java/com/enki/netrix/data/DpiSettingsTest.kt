@@ -22,7 +22,8 @@ class DpiSettingsTest {
         assertEquals(DesyncMethod.SPLIT_REVERSE, DesyncMethod.fromRootPreference("SPLIT_REVERSE"))
         assertEquals(DesyncMethod.DISORDER, DesyncMethod.fromRootPreference("DISORDER"))
         assertEquals(DesyncMethod.DISORDER_REVERSE, DesyncMethod.fromRootPreference("DISORDER_REVERSE"))
-        assertEquals(DesyncMethod.GECIT_FAKE, DesyncMethod.fromRootPreference("GECIT_FAKE"))
+        assertEquals(DesyncMethod.FAKE, DesyncMethod.fromRootPreference("FAKE"))
+        assertEquals(DesyncMethod.FAKE, DesyncMethod.fromRootPreference("GECIT_FAKE"))
     }
 
     @Test
@@ -33,19 +34,18 @@ class DpiSettingsTest {
         assertEquals(DesyncMethod.DISORDER, DesyncMethod.DISORDER.forRootDaemon())
         assertEquals(DesyncMethod.SPLIT_REVERSE, DesyncMethod.SPLIT_REVERSE.forRootDaemon())
         assertEquals(DesyncMethod.DISORDER_REVERSE, DesyncMethod.DISORDER_REVERSE.forRootDaemon())
-        assertEquals(DesyncMethod.GECIT_FAKE, DesyncMethod.GECIT_FAKE.forRootDaemon())
     }
 
     @Test
     fun nfqueueSettingsSerializesWhitelistAndEscapesJson() {
         val json = com.enki.netrix.native.NfqueueSettings(
             method = "FAKE",
-            fakeTtl = 4,
+            fakeTtl = 1,
             whitelist = setOf("sub.example.com.", "a\"b\\c.test")
         ).toJson()
 
         assertTrue(json.contains("\"method\":\"FAKE\""))
-        assertTrue(json.contains("\"fake_ttl\":4"))
+        assertTrue(json.contains("\"fake_ttl\":1"))
         assertTrue(json.contains("\"whitelist\":[\"a\\\"b\\\\c.test\",\"sub.example.com\"]"))
     }
 
@@ -79,7 +79,7 @@ class DpiSettingsTest {
         assertEquals(DesyncMethod.TLS_RECORD_SPLIT, defaults.desyncMethod)
         assertEquals(true, defaults.useDoh)
         assertEquals(10L, defaults.splitDelay)
-        assertEquals(4, defaults.fakeTtl)
+        assertEquals(1, defaults.fakeTtl)
     }
 
     @Test

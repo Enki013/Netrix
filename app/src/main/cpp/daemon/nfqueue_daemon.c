@@ -163,7 +163,7 @@ int main(int argc, char* argv[]) {
         .desync_http = true,
         .mix_host_case = true,
         .block_quic = true,
-        .fake_ttl = 4
+        .fake_ttl = 1
     };
     dpi_bypass_init(&settings);
 
@@ -469,9 +469,8 @@ static void parse_settings_from_command(const char* cmd, DpiBypassSettings* sett
         settings->method = BYPASS_DISORDER_REVERSE;
     } else if (strstr(cmd, "\"method\":\"DISORDER\"") || strstr(cmd, "\"method\": \"DISORDER\"")) {
         settings->method = BYPASS_DISORDER;
-    } else if (strstr(cmd, "\"method\":\"GECIT_FAKE\"") || strstr(cmd, "\"method\": \"GECIT_FAKE\"")) {
-        settings->method = BYPASS_GECIT_FAKE;
-    } else if (strstr(cmd, "\"method\":\"FAKE\"") || strstr(cmd, "\"method\": \"FAKE\"")) {
+    } else if (strstr(cmd, "\"method\":\"FAKE\"") || strstr(cmd, "\"method\": \"FAKE\"") ||
+               strstr(cmd, "\"method\":\"GECIT_FAKE\"") || strstr(cmd, "\"method\": \"GECIT_FAKE\"")) {
         settings->method = BYPASS_FAKE;
     } else if (strstr(cmd, "\"method\":\"SPLIT\"") || strstr(cmd, "\"method\": \"SPLIT\"")) {
         settings->method = BYPASS_SPLIT;

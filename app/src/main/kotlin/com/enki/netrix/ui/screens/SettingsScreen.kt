@@ -128,27 +128,31 @@ fun SettingsScreen(
 
             // === 1. BYPASS METHOD ===
             item {
-                val activeMethod = if (settings.useRootMode) settings.desyncMethod.forRootDaemon() else settings.desyncMethod
+                val activeMethod = if (settings.useRootMode) {
+                    settings.desyncMethod.forRootDaemon()
+                } else {
+                    settings.desyncMethod.safeForVpnStream()
+                }
                 SettingsSection(title = stringResource(R.string.settings_bypass_method)) {
                     Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
                         if (!settings.useRootMode) {
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.TLS_RECORD_SPLIT,
+                                    selected = activeMethod == DesyncMethod.TLS_RECORD_SPLIT,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.TLS_RECORD_SPLIT)) },
                                     label = { Text(stringResource(R.string.bypass_tls_record)) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.SPLIT,
+                                    selected = activeMethod == DesyncMethod.SPLIT,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.SPLIT)) },
                                     label = { Text(stringResource(R.string.bypass_split)) },
                                     modifier = Modifier.weight(1f)
                                 )
                                 FilterChip(
-                                    selected = settings.desyncMethod == DesyncMethod.DISORDER,
+                                    selected = activeMethod == DesyncMethod.DISORDER,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
-                                    label = { Text(stringResource(R.string.bypass_disorder)) },
+                                    label = { Text(stringResource(R.string.bypass_multi_split)) },
                                     modifier = Modifier.weight(1f)
                                 )
                             }
@@ -166,31 +170,47 @@ fun SettingsScreen(
                                     label = { Text(stringResource(R.string.bypass_split_reverse)) },
                                     modifier = Modifier.weight(1f)
                                 )
-                                FilterChip(
-                                    selected = activeMethod == DesyncMethod.DISORDER,
-                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
-                                    label = { Text(stringResource(R.string.bypass_disorder)) },
-                                    modifier = Modifier.weight(1f)
-                                )
                             }
                             Row(
                                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 FilterChip(
+                                    selected = activeMethod == DesyncMethod.DISORDER || activeMethod == DesyncMethod.DISORDER_REVERSE,
+                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.DISORDER)) },
+                                    label = { Text(stringResource(R.string.bypass_disorder)) },
+                                    modifier = Modifier.weight(1f)
+                                )
+                                FilterChip(
                                     selected = activeMethod == DesyncMethod.FAKE,
                                     onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.FAKE)) },
                                     label = { Text(stringResource(R.string.bypass_fake)) },
                                     modifier = Modifier.weight(1f)
                                 )
-                                FilterChip(
-                                    selected = activeMethod == DesyncMethod.GECIT_FAKE,
-                                    onClick = { updateSettings(settings.copy(desyncMethod = DesyncMethod.GECIT_FAKE)) },
-                                    label = { Text(stringResource(R.string.bypass_gecit_fake)) },
-                                    modifier = Modifier.weight(1f)
-                                )
                             }
                         }
+                        val methodDescRes = if (!settings.useRootMode) {
+                            when (activeMethod) {
+                                DesyncMethod.TLS_RECORD_SPLIT -> R.string.bypass_desc_tls_record
+                                DesyncMethod.SPLIT -> R.string.bypass_desc_split
+                                DesyncMethod.DISORDER -> R.string.bypass_desc_multi_split
+                                else -> R.string.bypass_desc_split
+                            }
+                        } else {
+                            when (activeMethod) {
+                                DesyncMethod.SPLIT -> R.string.bypass_desc_split
+                                DesyncMethod.SPLIT_REVERSE -> R.string.bypass_desc_split_reverse
+                                DesyncMethod.DISORDER, DesyncMethod.DISORDER_REVERSE -> R.string.bypass_desc_disorder
+                                DesyncMethod.FAKE -> R.string.bypass_desc_fake
+                                else -> R.string.bypass_desc_split
+                            }
+                        }
+                        Text(
+                            text = stringResource(methodDescRes),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
                     }
                     SettingsSwitchRow(Icons.Default.Https, stringResource(R.string.bypass_https_desync), stringResource(R.string.bypass_https_desync_desc), settings.desyncHttps) { updateSettings(settings.copy(desyncHttps = it)) }
                     SettingsSwitchRow(Icons.Default.Http, stringResource(R.string.bypass_http_desync), stringResource(R.string.bypass_http_desync_desc), settings.desyncHttp) { updateSettings(settings.copy(desyncHttp = it)) }
@@ -199,24 +219,27 @@ fun SettingsScreen(
             
             // === 2. ADVANCED SETTINGS ===
             item {
-                val activeMethod = if (settings.useRootMode) settings.desyncMethod.forRootDaemon() else settings.desyncMethod
+                val activeMethod = if (settings.useRootMode) {
+                    settings.desyncMethod.forRootDaemon()
+                } else {
+                    settings.desyncMethod.safeForVpnStream()
+                }
                 SettingsSection(title = stringResource(R.string.settings_advanced)) {
                     // Split position: fallback offset when SNI/Host is unavailable
                     if (activeMethod in listOf(
                             DesyncMethod.TLS_RECORD_SPLIT,
                             DesyncMethod.SPLIT,
                             DesyncMethod.SPLIT_REVERSE,
-                            DesyncMethod.FAKE,
-                            DesyncMethod.GECIT_FAKE
+                            DesyncMethod.FAKE
                         )
                     ) {
                         SettingsSliderRow(stringResource(R.string.advanced_split_position), settings.firstPacketSize.toFloat(), 1f..64f, { updateSettings(settings.copy(firstPacketSize = it.toInt())) }, "${settings.firstPacketSize}. byte")
                     }
-                    // Fragment count: For DISORDER
-                    if (activeMethod == DesyncMethod.DISORDER) {
+                    // Fragment count: For DISORDER / Multi-Split
+                    if (activeMethod == DesyncMethod.DISORDER || activeMethod == DesyncMethod.DISORDER_REVERSE) {
                         SettingsSliderRow(stringResource(R.string.advanced_fragment_count), settings.splitCount.toFloat(), 2f..10f, { updateSettings(settings.copy(splitCount = it.toInt())) }, "${settings.splitCount}")
                     }
-                    if (activeMethod == DesyncMethod.GECIT_FAKE) {
+                    if (activeMethod == DesyncMethod.FAKE) {
                         SettingsSliderRow(
                             stringResource(R.string.advanced_fake_ttl),
                             settings.fakeTtl.toFloat(),

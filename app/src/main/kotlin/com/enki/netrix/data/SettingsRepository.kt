@@ -74,7 +74,7 @@ object SettingsRepository {
             splitCount = prefs.getInt("split_count", 4),
             fakeHex = prefs.getString("fake_hex", "474554202f20485454502f312e300d0a0d0a") ?: "474554202f20485454502f312e300d0a0d0a",
             fakeCount = prefs.getInt("fake_count", 1),
-            fakeTtl = prefs.getInt("fake_ttl", 4),
+            fakeTtl = prefs.getInt("fake_ttl", 1),
             useDoh = prefs.getBoolean("use_doh", true),
             customDnsEnabled = prefs.getBoolean("dns_enabled", false),
             customDns = prefs.getString("dns1", "94.140.14.14") ?: "94.140.14.14",

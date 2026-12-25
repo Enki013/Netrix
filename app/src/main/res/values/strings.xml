@@ -52,8 +52,14 @@
     <string name="bypass_split">Split</string>
     <string name="bypass_split_reverse">Reverse Split</string>
     <string name="bypass_disorder">Disorder</string>
+    <string name="bypass_multi_split">Multi-Split</string>
     <string name="bypass_fake">Fake</string>
-    <string name="bypass_gecit_fake">Gecit Fake</string>
+    <string name="bypass_desc_tls_record">Splits TLS ClientHello into 2 valid TLS records (safest for VPN)</string>
+    <string name="bypass_desc_split">Splits SNI/Host into 2 ordered TCP segments (most stable)</string>
+    <string name="bypass_desc_split_reverse">Sends the 2nd TCP segment before the 1st (high bypass, no TTL tuning)</string>
+    <string name="bypass_desc_multi_split">Splits SNI/Host into multiple ordered TCP segments</string>
+    <string name="bypass_desc_disorder">Splits SNI/Host into multiple segments and sends them in reverse order</string>
+    <string name="bypass_desc_fake">Sends a low-TTL fake ClientHello before splitting the real one (strongest)</string>
     
     <string name="bypass_https_desync">HTTPS Desync</string>
     <string name="bypass_https_desync_desc">Process secure HTTPS (TLS) connections</string>
